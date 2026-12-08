@@ -1,0 +1,2 @@
+vkpymusic==4.0.2
+curl_cffi==0.15.0

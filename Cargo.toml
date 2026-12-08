@@ -1,0 +1,29 @@
+[package]
+name = "fkmusic"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "web-colors", "tokio", "qr_code", "image-without-codecs", "canvas", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+fastrand = "2"
+rodio = { version = "=0.22.1", default-features = false, features = ["playback"] }
+rusqlite = "0.39"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "io-util", "process", "macros"] }
+url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["wayland", "x11"] }
+ksni = "0.3.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2"
+tray-icon = { version = "0.28", default-features = false }
+
+[profile.release]
+strip = "symbols"

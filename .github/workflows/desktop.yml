@@ -1,0 +1,68 @@
+name: Desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libsqlite3-dev
+          rustup toolchain install 1.95.0 --profile minimal
+      - name: Test
+        run: cargo +1.95.0 test --locked -- --include-ignored
+      - name: Build
+        run: cargo +1.95.0 build --locked --release
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.target }}
+      - name: Install build dependencies
+        run: brew install ffmpeg uv
+      - name: Test
+        run: cargo +1.95.0 test --locked --target ${{ matrix.target }} -- --include-ignored
+      - name: Build .app
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: ./packaging/macos/build.sh
+      - name: Test installation from archive
+        run: |
+          export HOME="$RUNNER_TEMP/fkmusic-install-test"
+          sh ./install-macos.sh target/macos/fkmusic-macos-${{ matrix.arch }}.zip
+          app="$HOME/Applications/fkmusic.app"
+          "$app/Contents/Resources/python/bin/python3.13" -IB -c 'import curl_cffi, vkpymusic, ytmusicapi, yt_dlp'
+          "$app/Contents/Resources/bin/ffmpeg" -version
+          "$app/Contents/Resources/bin/deno" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fkmusic-macos-${{ matrix.arch }}
+          path: |
+            target/macos/fkmusic-macos-${{ matrix.arch }}.zip
+            target/macos/fkmusic-macos-${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
