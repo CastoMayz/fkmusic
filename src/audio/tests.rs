@@ -75,44 +75,93 @@ fn check_stalled_recovery(known_backup: bool) {
             wav.extend(sample.to_le_bytes());
         }
 
+        let wav = Arc::new(wav);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let server_done = done.clone();
         let server = thread::spawn(move || {
-            let mut stalled = Vec::new();
+            let mut workers = Vec::new();
             while !server_done.load(Ordering::Relaxed) {
                 let Ok((mut client, _)) = listener.accept() else {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 };
-                client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                client.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut headers = Vec::new();
-                let mut byte = [0];
-                while !headers.ends_with(b"\r\n\r\n") {
-                    client.read_exact(&mut byte).unwrap();
-                    headers.push(byte[0]);
-                }
-                let request = String::from_utf8(headers).unwrap();
-                if request.starts_with("GET /stalled ") {
-                    write!(client, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len()).unwrap();
-                    client.write_all(&wav[..44 + RATE as usize * 4 * 3]).unwrap();
-                    stalled.push(client);
-                    continue;
-                }
-                let offset = request.lines().find_map(|line| {
-                    line.to_ascii_lowercase().strip_prefix("range: bytes=")?
-                        .split_once('-')?.0.parse::<usize>().ok()
-                });
-                let start = offset.unwrap_or_default().min(wav.len() - 1);
-                let _ = if offset.is_some() {
-                    write!(client, "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len() - 1, wav.len(), wav.len() - start)
-                } else {
-                    write!(client, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len())
-                };
-                let _ = client.write_all(&wav[start..]);
+                let wav = wav.clone();
+                let worker_done = server_done.clone();
+                workers.push(thread::spawn(move || {
+                    // Accepted sockets inherit O_NONBLOCK from the listener on macOS/BSD.
+                    client.set_nonblocking(false).unwrap();
+                    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    client.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut headers = Vec::new();
+                    let mut byte = [0];
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        if client.read_exact(&mut byte).is_err() {
+                            return;
+                        }
+                        headers.push(byte[0]);
+                    }
+                    let Ok(request) = String::from_utf8(headers) else {
+                        return;
+                    };
+                    let requested_range = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        let (start, end) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+                        let start = start.parse::<usize>().ok()?;
+                        let end = if end.is_empty() {
+                            wav.len() - 1
+                        } else {
+                            end.parse::<usize>().ok()?.min(wav.len() - 1)
+                        };
+                        Some((start, end))
+                    });
+                    let (start, end) = requested_range.unwrap_or((0, wav.len() - 1));
+                    if start > end {
+                        let _ = write!(
+                            client,
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            wav.len()
+                        );
+                        return;
+                    }
+                    let response = if requested_range.is_some() {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\n",
+                            wav.len()
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\n".into()
+                    };
+                    let body = &wav[start..=end];
+                    if write!(
+                        client,
+                        "{response}Content-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    if request.starts_with("GET /stalled ") {
+                        let available = (44 + RATE as usize * 4 * 3).saturating_sub(start);
+                        if available < body.len() {
+                            let _ = client.write_all(&body[..available]);
+                            while !worker_done.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            return;
+                        }
+                    }
+                    let _ = client.write_all(body);
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
 

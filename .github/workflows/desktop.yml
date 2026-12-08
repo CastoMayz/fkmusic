@@ -45,8 +45,12 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal --target ${{ matrix.target }}
       - name: Install build dependencies
         run: brew install ffmpeg uv
-      - name: Test
-        run: cargo +1.95.0 test --locked --target ${{ matrix.target }} -- --include-ignored
+      - name: Compile and link tests
+        run: cargo +1.95.0 test --locked --target ${{ matrix.target }} --no-run
+      - name: Run unit tests
+        run: cargo +1.95.0 test --locked --target ${{ matrix.target }}
+      - name: Run FFmpeg integration tests
+        run: cargo +1.95.0 test --locked --target ${{ matrix.target }} -- --ignored
       - name: Build .app
         env:
           RUSTUP_TOOLCHAIN: '1.95.0'
