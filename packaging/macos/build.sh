@@ -35,7 +35,7 @@ fi
     -c "Add :CFBundleShortVersionString string $version" \
     -c "Add :CFBundleVersion string $version" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
-lipo -verify_arch "$arch" "$app/Contents/MacOS/fkmusic"
+lipo "$app/Contents/MacOS/fkmusic" -verify_arch "$arch"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 
