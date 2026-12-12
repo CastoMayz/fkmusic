@@ -521,8 +521,11 @@ impl App {
             if let Some(tray) = &mut self.macos_tray {
                 tray.update(playback);
             }
-            if let Some(media) = &mut self.macos_media {
-                media.update(self.media_snapshot());
+            if self.macos_media.is_some() {
+                let snapshot = self.media_snapshot();
+                if let Some(media) = &mut self.macos_media {
+                    media.update(snapshot);
+                }
             }
         }
         if self.window.is_none() && self.settings_ui.window.is_none()
