@@ -19,7 +19,10 @@ APP = "7913379"
 RETURN = SITE + "/feed"
 LOGIN_HOSTS = {"vk.ru", "id.vk.ru", "login.vk.ru", "api.vk.ru",
                "vk.com", "id.vk.com", "login.vk.com", "api.vk.com"}
-COOKIE_DOMAINS = {"vk.ru", ".vk.ru", "login.vk.ru", "vk.com", ".vk.com", "login.vk.com"}
+COOKIE_DOMAINS = {
+    "vk.ru", ".vk.ru", "login.vk.ru", ".login.vk.ru",
+    "vk.com", ".vk.com", "login.vk.com", ".login.vk.com",
+}
 MEDIA_DOMAINS = ("vk.com", "vk.ru", "vkuseraudio.ru", "vkuseraudio.com",
                  "vkuseraudio.net", "userapi.com", "vk-cdn.net", "vkuser.net", "okcdn.ru")
 ARTWORK_DOMAINS = MEDIA_DOMAINS + ("vkuserphoto.ru", "vkuserphoto.com")
@@ -48,6 +51,16 @@ class MusicKeyRejected(WebError):
 
 class TrackRestricted(WebError):
     pass
+
+
+class UnknownMethod(WebError):
+    pass
+
+
+class InvalidParams(WebError):
+    def __init__(self, message, detail=""):
+        super().__init__(message)
+        self.detail = detail
 
 
 def send(event, **fields):
@@ -182,16 +195,29 @@ class Website:
 
         self.request_error = RequestException
         self.http = requests.Session(impersonate="chrome136", timeout=15)
+        self._install_cookie_sync()
         self.http.headers.update({
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
             "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.7",
             "Sec-CH-UA-Platform": '"Linux"',
         })
 
+    def _install_cookie_sync(self):
+        # curl_cffi merges CurlInfo.COOKIELIST into CookieJar without clearing
+        # cookies removed by libcurl on Set-Cookie expiration, causing deleted
+        # VK session cookies to be re-sent on the next redirect hop in a loop.
+        cookies = self.http.cookies
+        sync = getattr(cookies, "update_cookies_from_curl", None)
+        if callable(sync):
+            def replace_cookies(morsels):
+                cookies.jar.clear()
+                sync(morsels)
+            cookies.update_cookies_from_curl = replace_cookies
+
     def request(self, method, url, *, follow=False, **kwargs):
         # Validate each hop before sending any session data. curl's cookie jar
         # applies domain, host-only, path and secure rules to every request.
-        for _ in range(6):
+        for _ in range(12):
             if not trusted_url(url, LOGIN_HOSTS | {"web.api.vk.ru"}):
                 raise WebError("ВК вернул неподдерживаемый адрес перехода.")
             try:
@@ -226,6 +252,11 @@ class Website:
                 raise MusicKeyRejected("ВК отклонил ключ музыки.")
             if method == "audio.getLyrics" and code in (104, "104"):
                 return None
+            if code in (3, "3"):
+                raise UnknownMethod(f"Метод ВК {method} недоступен (код 3).")
+            if code in (100, "100"):
+                detail = str(value["error"].get("error_msg") or "")
+                raise InvalidParams(f"ВК отклонил запрос {method} (код 100).", detail)
             # A rejected music key is distinct from an expired website session.
             raise WebError(f"ВК отклонил запрос {method} (код {code if type(code) is int else 'неизвестен'}).")
         if "response" not in value:
@@ -243,15 +274,19 @@ class Website:
         cookies = session["cookies"]
         if not isinstance(cookies, list) or not 1 <= len(cookies) <= 256:
             raise SessionExpired("Сессия ВК недоступна.")
+        now = time.time()
         for c in cookies:
             if (c["domain"] not in COOKIE_DOMAINS or type(c["secure"]) is not bool
                     or not c["path"].startswith("/") or len(c["value"]) > 16384
                     or any(ch in c["value"] for ch in "\r\n;")):
                 raise SessionExpired("Сессия ВК повреждена.")
+            expires = c["expires"]
+            if type(expires) in (int, float) and expires <= now:
+                continue
             self.http.cookies.jar.set_cookie(Cookie(
                 0, c["name"], c["value"], None, False, c["domain"],
                 c["domain_specified"], c["domain"].startswith("."), c["path"], True,
-                c["secure"], c["expires"], c["expires"] is None, None, None, {}, False))
+                c["secure"], expires, expires is None, None, None, {}, False))
 
     def state(self, owner):
         return {"owner": owner, "cookies": self.cookies()}
@@ -379,7 +414,9 @@ class Website:
             if token:
                 return token
             confirmed |= state == "confirmed"
-            guest |= state == "guest" or urlsplit(page.url).path == "/"
+            final = urlsplit(page.url)
+            guest |= (state == "guest" or final.path == "/"
+                      or final.hostname in ("id.vk.ru", "id.vk.com"))
         response = self.request("POST", "https://login.vk.ru/?act=web_token",
                                 data={"app_id": "6287487", "version": "1"},
                                 headers={"Origin": SITE, "Referer": SITE + "/"})
@@ -467,6 +504,37 @@ class Website:
             if data != 1 and not (isinstance(data, list) and data):
                 raise WebError("ВК не подтвердил добавление трека. Проверь содержимое плейлиста.")
             send("playlist_changed", web_session=self.state(owner))
+        elif request["action"] == "remove_from_playlist":
+            self.remove_from_playlist(owner, request)
+            send("playlist_changed", web_session=self.state(owner))
+        elif request["action"] == "rename_playlist":
+            playlist = audio_identity(request["playlist"])
+            title = request["title"].strip()
+            if not playlist or playlist[0] != owner:
+                raise WebError("Выбери свой плейлист ВК.")
+            if not 0 < len(title) <= 150:
+                raise WebError("Название плейлиста должно содержать от 1 до 150 символов.")
+            params = {
+                "owner_id": owner, "playlist_id": playlist[1], "title": title,
+                "access_token": self.music_key(owner),
+            }
+            if isinstance(request.get("description"), str):
+                params["description"] = request["description"]
+            data = self.api("audio.editPlaylist", params)
+            if data != 1 and not (isinstance(data, dict) and data):
+                raise WebError("ВК не подтвердил переименование плейлиста.")
+            send("playlist_changed", web_session=self.state(owner))
+        elif request["action"] == "delete_playlist":
+            playlist = audio_identity(request["playlist"])
+            if not playlist or playlist[0] != owner:
+                raise WebError("Выбери свой плейлист ВК.")
+            data = self.api("audio.deletePlaylist", {
+                "owner_id": owner, "playlist_id": playlist[1],
+                "access_token": self.music_key(owner),
+            })
+            if data != 1 and not (isinstance(data, dict) and data):
+                raise WebError("ВК не подтвердил удаление плейлиста.")
+            send("playlist_changed", web_session=self.state(owner))
         elif request["action"] == "search_playlists":
             data = self.api("audio.searchPlaylists", {"q": request["query"], "count": PLAYLIST_PAGE_SIZE,
                                                      "access_token": self.music_key(owner)})
@@ -502,14 +570,25 @@ class Website:
                                                       "count": LIBRARY_PAGE_SIZE,
                                                       "access_token": self.music_key(owner)})
             send("library_page", **track_page(data, offset), web_session=self.state(owner))
+        elif request["action"] == "mix_settings":
+            mix_id, categories = self.mix_settings(self.music_key(owner))
+            send("mix_settings", mix_id=mix_id, categories=categories, web_session=self.state(owner))
         elif request["action"] == "mix":
             seed = request.get("seed")
-            params = {"mix_id": "vk_mix"}
+            requested_mix = request.get("mix_id")
+            mix_id = requested_mix if isinstance(requested_mix, str) and valid_reference(requested_mix) else "vk_mix"
+            params = {"mix_id": mix_id}
             if seed is not None:
                 track_owner, track_id = int(seed["owner"]), int(seed["id"])
                 if not track_owner or track_id <= 0:
                     raise WebError("Некорректный трек для микса.")
                 params.update(mix_id="track_mix", entity_id=f"{track_owner}_{track_id}")
+            else:
+                options = parse_mix_options(request.get("options"))
+                if options:
+                    params["options"] = json.dumps(options, ensure_ascii=False)
+                if request.get("append"):
+                    params["append"] = "1"
             data = self.api("audio.getStreamMixAudios", {**params, "access_token": self.music_key(owner)})
             rows = audio_rows({"items": data}, LIBRARY_PAGE_SIZE)
             send("tracks", tracks=track_items(rows), web_session=self.state(owner))
@@ -530,8 +609,82 @@ class Website:
         elif request["action"] == "favorite":
             result = self.set_library_membership(owner, request)
             send("favorite", **result, web_session=self.state(owner))
+        elif request["action"] == "dislike":
+            result = self.set_dislike(owner, request)
+            send("dislike", **result, web_session=self.state(owner))
         else:
             raise WebError("Неизвестная команда адаптера сайта ВК.")
+
+    def mix_settings(self, key):
+        for candidate in ("vk_mix", "common"):
+            try:
+                data = self.api("audio.getStreamMixSettings", {"mix_id": candidate, "access_token": key})
+            except WebError:
+                if candidate == "common":
+                    raise
+                continue
+            settings = data.get("settings") if isinstance(data, dict) else None
+            raw_categories = (
+                settings.get("mix_categories")
+                if isinstance(settings, dict)
+                else (data.get("mix_categories") if isinstance(data, dict) else None)
+            )
+            categories = parse_mix_categories(raw_categories)
+            if categories:
+                return candidate, categories
+        return "vk_mix", []
+
+    def remove_from_playlist(self, owner, request):
+        playlist = audio_identity(request["playlist"])
+        track = request["track"]
+        wanted = audio_identity(track)
+        if not playlist or playlist[0] != owner or not wanted:
+            raise WebError("Выбери свой плейлист ВК и трек ВК.")
+        key = self.music_key(owner)
+        try:
+            data = self.api("audio.removeFromPlaylist", {
+                "owner_id": owner, "playlist_id": playlist[1],
+                "audio_ids": track, "access_token": key,
+            })
+        except UnknownMethod:
+            rows = []
+            offset = 0
+            while offset < 5000:
+                page = self.api("audio.get", {
+                    "owner_id": owner, "playlist_id": playlist[1], "album_id": playlist[1],
+                    "offset": offset, "count": 200, "access_token": key,
+                })
+                items = audio_rows(page, 200)
+                if not items:
+                    break
+                rows.extend(items)
+                if len(items) < 200:
+                    break
+                offset += len(items)
+            ids = []
+            removed = False
+            for row in rows:
+                pair = (audio_identity(f'{row.get("owner_id")}_{row.get("id")}')
+                        if isinstance(row, dict) else None)
+                if pair is None:
+                    continue
+                if not removed and pair == wanted:
+                    removed = True
+                    continue
+                ids.append(f"{pair[0]}_{pair[1]}")
+            if not removed:
+                raise WebError("Трек не найден в этом плейлисте ВК.") from None
+            params = {
+                "owner_id": owner, "playlist_id": playlist[1],
+                "audio_ids": ",".join(ids), "access_token": key,
+            }
+            if isinstance(request.get("title"), str) and request["title"].strip():
+                params["title"] = request["title"].strip()
+            if isinstance(request.get("description"), str):
+                params["description"] = request["description"]
+            data = self.api("audio.editPlaylist", params)
+        if data != 1 and not (isinstance(data, (dict, list)) and data):
+            raise WebError("ВК не подтвердил удаление трека из плейлиста.")
 
     def artist_page(self, reference, key):
         name, artist_id = reference.get("name"), reference.get("id")
@@ -616,7 +769,33 @@ class Website:
             raise WebError("ВК вернул неожиданный ответ после добавления. Обнови «Мою музыку».")
         return {"liked": True, "owned_copy": f"{owner}_{added}"}
 
-    def reload_rows(self, owner, action, field, value):
+    def set_dislike(self, owner, request):
+        source = audio_identity(f'{request["owner"]}_{request["id"]}')
+        disliked = request.get("disliked")
+        if owner <= 0 or request.get("account") != str(owner) or source is None or type(disliked) is not bool:
+            raise WebError("Некорректная запись для дизлайка ВК.")
+        key = self.music_key(owner)
+        method = "audio.addDislike" if disliked else "audio.removeDislike"
+        identity = f"{source[0]}_{source[1]}"
+        candidates = [
+            {"audio_ids": identity, "access_token": key},
+            {"audio_owner_id": str(source[0]), "audio_id": str(source[1]), "access_token": key},
+            {"owner_id": str(source[0]), "audio_id": str(source[1]), "access_token": key},
+            {"audio_id": identity, "access_token": key},
+        ]
+        last_error = None
+        for params in candidates:
+            try:
+                data = self.api(method, params)
+            except InvalidParams as error:
+                last_error = error
+                continue
+            if data in (1, True) or isinstance(data, (dict, list)):
+                return {"disliked": disliked}
+            raise WebError("ВК не подтвердил изменение дизлайка.")
+        raise last_error or WebError("ВК не подтвердил изменение дизлайка.")
+
+    def _post_reload_rows(self, owner, action, field, value):
         response = self.request("POST", SITE + "/al_audio.php",
                                 data={"act": action, "al": "1", field: value},
                                 headers={"Origin": SITE, "Referer": f"{SITE}/audios{owner}"})
@@ -624,15 +803,36 @@ class Website:
             payload = decode_json(response.text)["payload"]
             status = payload[0]
             if status in (3, 4):
-                raise SessionExpired("Сессия сайта ВК истекла.")
+                return status, None
             if status != 0:
                 raise WebError("ВК отказал в доступе к потоку этой записи.")
             rows = payload[1][0]
             if not isinstance(rows, list):
                 raise TypeError
-            return rows
+            return 0, rows
         except (ValueError, KeyError, TypeError, IndexError):
             raise WebError("ВК вернул неожиданный ответ при запросе потока.") from None
+
+    def reload_rows(self, owner, action, field, value):
+        status, rows = self._post_reload_rows(owner, action, field, value)
+        if status == 0:
+            return rows
+        # al_audio.php returns status 3/4 on stale remixsid, IP/VPN changes, or
+        # site redirects. Verify and refresh website cookies via music_key()
+        # before concluding the session is expired.
+        previous_key = getattr(self, "_request_music_key", None)
+        self._request_music_key = None
+        try:
+            self._request_music_key = self.music_key(owner)
+        except SessionExpired:
+            raise
+        except WebError:
+            self._request_music_key = previous_key
+            raise WebError("ВК временно отклонил запрос потока. Попробуй ещё раз.") from None
+        status, rows = self._post_reload_rows(owner, action, field, value)
+        if status == 0:
+            return rows
+        raise WebError("ВК отказал в доступе к потоку этой записи.")
 
     def resolve_track(self, owner, wanted, details=None):
         def candidate(row):
@@ -905,9 +1105,13 @@ def track_covers(row):
     else:
         fields = [row.get("cover_url"), row.get("coverUrl")]
         album = row.get("album")
-        for thumb in (album.get("thumb") if isinstance(album, dict) else None, row.get("thumb")):
-            if isinstance(thumb, dict):
-                fields.extend(thumb.get(f"photo_{size}") for size in THUMB_SIZES)
+        thumbs = (album.get("thumb") if isinstance(album, dict) else None, row.get("thumb"))
+        thumb_fields = [thumb for thumb in thumbs if isinstance(thumb, dict)]
+        fields.extend(
+            thumb.get(f"photo_{size}")
+            for size in sorted(THUMB_SIZES, reverse=True)
+            for thumb in thumb_fields
+        )
     return list(islice(artwork_urls(fields), 3))
 
 
@@ -972,6 +1176,56 @@ def stream_urls(row):
     if url and url not in urls:
         urls.append(url)
     return urls[:3]
+
+
+def parse_mix_categories(raw_categories):
+    if not isinstance(raw_categories, list):
+        return []
+    categories = []
+    for category in raw_categories:
+        if not isinstance(category, dict):
+            continue
+        cat_id = str(category.get("id") or "").strip()
+        title = (category.get("title") or "").strip()
+        if not cat_id or not title:
+            continue
+        options = []
+        for option in category.get("options") or []:
+            if not isinstance(option, dict):
+                continue
+            opt_id = str(option.get("id") or "").strip()
+            opt_title = (option.get("title") or "").strip()
+            if opt_id and opt_title:
+                options.append({
+                    "id": opt_id,
+                    "title": opt_title,
+                    "selected": bool(option.get("selected")),
+                })
+        if options:
+            cat_type = str(category.get("type") or "").lower()
+            categories.append({
+                "id": cat_id,
+                "title": title,
+                "multi": "multi" in cat_type,
+                "options": options,
+            })
+    return categories
+
+
+def parse_mix_options(raw_options):
+    if not isinstance(raw_options, dict):
+        return {}
+    cleaned = {}
+    for cat_id, values in raw_options.items():
+        if not isinstance(cat_id, str) or not valid_reference(cat_id) or not isinstance(values, list):
+            continue
+        opts = [
+            value for value in values
+            if isinstance(value, str) and valid_reference(value)
+        ]
+        if opts:
+            cleaned[cat_id] = opts
+    return cleaned
 
 
 def main():

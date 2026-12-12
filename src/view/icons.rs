@@ -1,6 +1,8 @@
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, mouse};
 
+use super::style;
+
 #[derive(Clone, Copy)]
 pub enum Icon {
     Play,
@@ -20,23 +22,50 @@ pub enum Icon {
     Search,
     Music,
     Playlists,
-    Library,
     Heart,
     HeartFilled,
+    ThumbDown,
+    ThumbDownFilled,
     Plus,
     Close,
     Settings,
+    Flask,
     Artist,
     ChevronRight,
+    Palette,
+    Monitor,
+    Info,
+    Check,
+    Refresh,
+    Sliders,
+    PlatformFk,
+    PlatformVk,
+    PlatformYouTube,
+    PlatformSoundCloud,
 }
 
 pub fn draw_sized<Message>(icon: Icon, color: Color, size: f32) -> canvas::Canvas<Glyph, Message> {
-    canvas::Canvas::new(Glyph(icon, color))
+    canvas::Canvas::new(Glyph(icon, GlyphColor::Fixed(color)))
         .width(size)
         .height(size)
 }
 
-pub struct Glyph(Icon, Color);
+pub fn draw_themed<Message>(
+    icon: Icon,
+    color: fn(style::Palette) -> Color,
+    size: f32,
+) -> canvas::Canvas<Glyph, Message> {
+    canvas::Canvas::new(Glyph(icon, GlyphColor::Themed(color)))
+        .width(size)
+        .height(size)
+}
+
+enum GlyphColor {
+    Fixed(Color),
+    Themed(fn(style::Palette) -> Color),
+}
+
+pub struct Glyph(Icon, GlyphColor);
 
 impl<Message> canvas::Program<Message> for Glyph {
     type State = ();
@@ -45,14 +74,17 @@ impl<Message> canvas::Program<Message> for Glyph {
         &self,
         _: &(),
         renderer: &Renderer,
-        _: &Theme,
+        theme: &Theme,
         bounds: Rectangle,
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let scale = (bounds.width.min(bounds.height) / 24.).max(0.1);
         frame.scale(scale);
-        let color = self.1;
+        let color = match self.1 {
+            GlyphColor::Fixed(color) => color,
+            GlyphColor::Themed(select) => select(style::of(theme)),
+        };
         let stroke = Stroke::default()
             .with_color(color)
             .with_width(1.7)
@@ -190,19 +222,6 @@ impl<Message> canvas::Program<Message> for Glyph {
                 frame.stroke(&line(&[(9., 11.5), (15., 11.5)]), stroke);
                 frame.stroke(&line(&[(9., 15.5), (13.5, 15.5)]), stroke);
             }
-            Icon::Library => {
-                frame.stroke(
-                    &shape(&[
-                        (3.5, 6.5),
-                        (9.5, 6.5),
-                        (11.5, 8.5),
-                        (20.5, 8.5),
-                        (20.5, 18.5),
-                        (3.5, 18.5),
-                    ]),
-                    stroke,
-                );
-            }
             Icon::Heart | Icon::HeartFilled => {
                 let heart = Path::new(|path| {
                     path.move_to(Point::new(12., 19.8));
@@ -226,6 +245,33 @@ impl<Message> canvas::Program<Message> for Glyph {
                     frame.stroke(&heart, stroke);
                 }
             }
+            Icon::ThumbDown | Icon::ThumbDownFilled => {
+                let thumb = Path::new(|path| {
+                    path.move_to(Point::new(15.5, 5.0));
+                    path.line_to(Point::new(7.2, 5.0));
+                    path.quadratic_curve_to(Point::new(5.5, 5.0), Point::new(5.0, 6.8));
+                    path.line_to(Point::new(3.8, 11.8));
+                    path.quadratic_curve_to(Point::new(3.5, 13.5), Point::new(5.4, 13.5));
+                    path.line_to(Point::new(10.2, 13.5));
+                    path.line_to(Point::new(9.2, 18.2));
+                    path.quadratic_curve_to(Point::new(9.0, 19.6), Point::new(10.4, 20.0));
+                    path.quadratic_curve_to(Point::new(11.6, 20.0), Point::new(12.2, 18.8));
+                    path.line_to(Point::new(15.5, 13.2));
+                    path.close();
+                });
+                let cuff = Path::rounded_rectangle(
+                    Point::new(17.0, 4.8),
+                    Size::new(3.4, 9.0),
+                    1.2.into(),
+                );
+                if matches!(self.0, Icon::ThumbDownFilled) {
+                    frame.fill(&thumb, color);
+                    frame.fill(&cuff, color);
+                } else {
+                    frame.stroke(&thumb, stroke);
+                    frame.stroke(&cuff, stroke);
+                }
+            }
             Icon::Plus => {
                 frame.stroke(&line(&[(12., 5.5), (12., 18.5)]), stroke);
                 frame.stroke(&line(&[(5.5, 12.), (18.5, 12.)]), stroke);
@@ -233,6 +279,21 @@ impl<Message> canvas::Program<Message> for Glyph {
             Icon::Close => {
                 frame.stroke(&line(&[(6.5, 6.5), (17.5, 17.5)]), stroke);
                 frame.stroke(&line(&[(17.5, 6.5), (6.5, 17.5)]), stroke);
+            }
+            Icon::Flask => {
+                frame.stroke(&line(&[(9.0, 4.5), (15.0, 4.5)]), stroke);
+                let flask = Path::new(|path| {
+                    path.move_to(Point::new(10.0, 4.5));
+                    path.line_to(Point::new(10.0, 9.5));
+                    path.line_to(Point::new(5.2, 17.5));
+                    path.quadratic_curve_to(Point::new(4.4, 19.2), Point::new(6.4, 19.2));
+                    path.line_to(Point::new(17.6, 19.2));
+                    path.quadratic_curve_to(Point::new(19.6, 19.2), Point::new(18.8, 17.5));
+                    path.line_to(Point::new(14.0, 9.5));
+                    path.line_to(Point::new(14.0, 4.5));
+                });
+                frame.stroke(&flask, stroke);
+                frame.stroke(&line(&[(7.3, 14.5), (16.7, 14.5)]), stroke);
             }
             Icon::Settings => {
                 frame.stroke(&Path::circle(Point::new(12., 12.), 3.3), stroke);
@@ -254,6 +315,140 @@ impl<Message> canvas::Program<Message> for Glyph {
             }
             Icon::ChevronRight => {
                 frame.stroke(&line(&[(9., 6.), (15., 12.), (9., 18.)]), stroke);
+            }
+            Icon::Palette => {
+                frame.stroke(&Path::circle(Point::new(12., 12.), 8.2), stroke);
+                for (x, y) in [(8.8, 9.4), (12., 7.8), (15.4, 9.6), (15.2, 14.2)] {
+                    frame.fill(&Path::circle(Point::new(x, y), 1.25), color);
+                }
+            }
+            Icon::Monitor => {
+                frame.stroke(
+                    &Path::rounded_rectangle(Point::new(3.8, 5.), Size::new(16.4, 11.2), 2.0.into()),
+                    stroke,
+                );
+                frame.stroke(&line(&[(12., 16.2), (12., 19.5)]), stroke);
+                frame.stroke(&line(&[(8.2, 19.5), (15.8, 19.5)]), stroke);
+            }
+            Icon::Info => {
+                frame.stroke(&Path::circle(Point::new(12., 12.), 8.2), stroke);
+                frame.fill(&Path::circle(Point::new(12., 8.3), 1.15), color);
+                frame.stroke(&line(&[(12., 11.2), (12., 16.4)]), stroke);
+            }
+            Icon::Check => {
+                frame.stroke(&line(&[(5.5, 12.5), (10., 17.), (18.5, 7.5)]), stroke);
+            }
+            Icon::Refresh => {
+                let arc = Path::new(|path| {
+                    path.move_to(Point::new(18.5, 9.5));
+                    path.quadratic_curve_to(Point::new(16.5, 4.5), Point::new(11., 5.));
+                    path.quadratic_curve_to(Point::new(5., 5.6), Point::new(5., 12.));
+                    path.quadratic_curve_to(Point::new(5., 18.4), Point::new(11.5, 19.));
+                    path.quadratic_curve_to(Point::new(16.2, 19.3), Point::new(18.3, 15.5));
+                });
+                frame.stroke(&arc, stroke);
+                frame.stroke(&line(&[(15.5, 9.5), (18.8, 9.8), (18.8, 6.4)]), stroke);
+            }
+            Icon::Sliders => {
+                frame.stroke(&line(&[(4., 7.), (9., 7.)]), stroke);
+                frame.stroke(&line(&[(13., 7.), (20., 7.)]), stroke);
+                frame.stroke(&Path::circle(Point::new(11., 7.), 2.0), stroke);
+                frame.stroke(&line(&[(4., 12.), (14., 12.)]), stroke);
+                frame.stroke(&line(&[(18., 12.), (20., 12.)]), stroke);
+                frame.stroke(&Path::circle(Point::new(16., 12.), 2.0), stroke);
+                frame.stroke(&line(&[(4., 17.), (7., 17.)]), stroke);
+                frame.stroke(&line(&[(11., 17.), (20., 17.)]), stroke);
+                frame.stroke(&Path::circle(Point::new(9., 17.), 2.0), stroke);
+            }
+            Icon::PlatformFk => {
+                let bold = Stroke::default()
+                    .with_color(color)
+                    .with_width(2.05)
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                // Stylized `f` + `k` enclosing a play triangle from assets/fkmusic-logo.png
+                let f_stem = Path::new(|path| {
+                    path.move_to(Point::new(10.6, 5.4));
+                    path.quadratic_curve_to(Point::new(7.0, 5.4), Point::new(7.0, 9.0));
+                    path.line_to(Point::new(7.0, 18.6));
+                });
+                frame.stroke(&f_stem, bold);
+                frame.stroke(&line(&[(4.4, 11.8), (10.0, 11.8)]), bold);
+
+                let k_stem = Path::new(|path| {
+                    path.move_to(Point::new(12.8, 5.6));
+                    path.line_to(Point::new(12.8, 18.4));
+                });
+                let k_play = Path::new(|path| {
+                    path.move_to(Point::new(12.8, 7.6));
+                    path.line_to(Point::new(19.3, 12.0));
+                    path.line_to(Point::new(12.8, 16.4));
+                });
+                frame.stroke(&k_stem, bold);
+                frame.stroke(&k_play, bold);
+                frame.stroke(&line(&[(16.5, 9.9), (19.5, 6.2)]), bold);
+                frame.stroke(&line(&[(16.2, 14.1), (19.5, 18.4)]), bold);
+            }
+            Icon::PlatformVk => {
+                let bold = Stroke::default()
+                    .with_color(color)
+                    .with_width(2.15)
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                // Stylized VK monogram
+                let v = Path::new(|path| {
+                    path.move_to(Point::new(3.2, 7.0));
+                    path.quadratic_curve_to(Point::new(5.5, 16.5), Point::new(10.6, 17.2));
+                    path.line_to(Point::new(11.6, 17.2));
+                    path.line_to(Point::new(11.6, 7.0));
+                });
+                frame.stroke(&v, bold);
+                let k_top = Path::new(|path| {
+                    path.move_to(Point::new(19.8, 7.0));
+                    path.quadratic_curve_to(Point::new(17.5, 11.4), Point::new(13.2, 12.2));
+                });
+                let k_bot = Path::new(|path| {
+                    path.move_to(Point::new(13.2, 12.2));
+                    path.quadratic_curve_to(Point::new(17.8, 12.8), Point::new(20.4, 17.2));
+                });
+                frame.stroke(&k_top, bold);
+                frame.stroke(&k_bot, bold);
+            }
+            Icon::PlatformYouTube => {
+                frame.stroke(&Path::circle(Point::new(12., 12.), 8.8), stroke);
+                let thin = Stroke::default()
+                    .with_color(Color {
+                        a: color.a * 0.55,
+                        ..color
+                    })
+                    .with_width(1.1);
+                frame.stroke(&Path::circle(Point::new(12., 12.), 5.9), thin);
+                frame.fill(&shape(&[(10.2, 8.7), (15.8, 12.), (10.2, 15.3)]), color);
+            }
+            Icon::PlatformSoundCloud => {
+                let bar = Stroke::default()
+                    .with_color(color)
+                    .with_width(1.75)
+                    .with_line_cap(LineCap::Round);
+                frame.stroke(&line(&[(3.0, 13.4), (3.0, 16.8)]), bar);
+                frame.stroke(&line(&[(5.8, 10.8), (5.8, 16.8)]), bar);
+                frame.stroke(&line(&[(8.6, 8.8), (8.6, 16.8)]), bar);
+                let cloud = Path::new(|path| {
+                    path.move_to(Point::new(11.4, 17.2));
+                    path.line_to(Point::new(19.0, 17.2));
+                    path.bezier_curve_to(
+                        Point::new(21.6, 17.2),
+                        Point::new(22.0, 13.4),
+                        Point::new(19.2, 12.4),
+                    );
+                    path.bezier_curve_to(
+                        Point::new(19.3, 8.3),
+                        Point::new(14.3, 6.2),
+                        Point::new(11.4, 9.2),
+                    );
+                    path.close();
+                });
+                frame.fill(&cloud, color);
             }
         }
         vec![frame.into_geometry()]

@@ -8,7 +8,14 @@ use std::{
     time::Duration,
 };
 
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source, source::SineWave};
+use rodio::{
+    DeviceSinkBuilder, MixerDeviceSink, Player, Source,
+    cpal::{
+        self,
+        traits::{DeviceTrait, HostTrait},
+    },
+    source::SineWave,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
@@ -17,13 +24,17 @@ use tokio::{
 };
 use url::Url;
 
+mod meter;
+
+pub use meter::{AudioMeter, BANDS};
+
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const CHUNK_BYTES: usize = 8192;
 const QUEUE_CHUNKS: usize = 48;
-const START_TIMEOUT: Duration = Duration::from_secs(6);
-const SWITCH_TIMEOUT: Duration = Duration::from_secs(3);
-const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(6);
+const STALL_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RECOVERIES: usize = 2;
 
 #[derive(Default)]
@@ -115,9 +126,54 @@ impl StreamState {
 pub struct Audio {
     player: Player,
     output: MixerDeviceSink,
-    pub duration: Duration,
+    duration: Duration,
     offset: Duration,
-    pub stream: Option<Arc<StreamState>>,
+    stream: Option<Arc<StreamState>>,
+    meter: Arc<AudioMeter>,
+}
+
+pub fn output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for device in devices {
+        if device.default_output_config().is_err() {
+            continue;
+        }
+        let Ok(description) = device.description() else {
+            continue;
+        };
+        let name = description.name().trim().to_owned();
+        if name.is_empty() || name.eq_ignore_ascii_case("null") || !seen.insert(name.clone()) {
+            continue;
+        }
+        names.push(name);
+    }
+    names
+}
+
+fn open_output(device_name: Option<&str>) -> Result<MixerDeviceSink, String> {
+    if let Some(target) = device_name
+        && let Ok(devices) = cpal::default_host().output_devices()
+    {
+        for device in devices {
+            if let Ok(description) = device.description()
+                && description.name() == target
+                && let Ok(builder) = DeviceSinkBuilder::from_device(device)
+                && let Ok(mut output) = builder.open_sink_or_fallback()
+            {
+                output.log_on_drop(false);
+                return Ok(output);
+            }
+        }
+    }
+    let mut output = DeviceSinkBuilder::open_default_sink()
+        .map_err(|error| format!("Нет доступного аудиовыхода: {error}"))?;
+    output.log_on_drop(false);
+    Ok(output)
 }
 
 impl Audio {
@@ -126,6 +182,7 @@ impl Audio {
         offset: Duration,
         volume: f32,
         output: Option<MixerDeviceSink>,
+        device_name: Option<&str>,
     ) -> Result<Self, String> {
         let duration = Duration::from_secs(24);
         let offset = offset.min(duration.saturating_sub(Duration::from_millis(100)));
@@ -136,7 +193,7 @@ impl Audio {
             .take_duration(duration)
             .fade_in(Duration::from_secs(1))
             .skip_duration(offset);
-        Self::new(signal, duration, volume, offset, None, output)
+        Self::new(signal, duration, volume, offset, None, output, device_name)
     }
 
     pub fn streaming(
@@ -144,6 +201,7 @@ impl Audio {
         offset: Duration,
         volume: f32,
         output: Option<MixerDeviceSink>,
+        device_name: Option<&str>,
     ) -> Result<(Self, StreamInput), String> {
         let (sender, receiver) = mpsc::channel(QUEUE_CHUNKS);
         let state = Arc::new(StreamState::default());
@@ -160,6 +218,7 @@ impl Audio {
             offset,
             Some(state.clone()),
             output,
+            device_name,
         )?;
         Ok((audio, StreamInput { sender, state }))
     }
@@ -171,25 +230,23 @@ impl Audio {
         offset: Duration,
         stream: Option<Arc<StreamState>>,
         output: Option<MixerDeviceSink>,
+        device_name: Option<&str>,
     ) -> Result<Self, String> {
         let output = match output {
             Some(output) => output,
-            None => {
-                let mut output = DeviceSinkBuilder::open_default_sink()
-                    .map_err(|error| format!("Нет доступного аудиовыхода: {error}"))?;
-                output.log_on_drop(false);
-                output
-            }
+            None => open_output(device_name)?,
         };
         let player = Player::connect_new(output.mixer());
+        let meter = Arc::new(AudioMeter::default());
         player.set_volume(volume);
-        player.append(source);
+        player.append(meter::MeteredSource::new(source, meter.clone()));
         Ok(Self {
             player,
             output,
             duration,
             offset,
             stream,
+            meter,
         })
     }
 
@@ -198,6 +255,35 @@ impl Audio {
             || self.offset + self.player.get_pos(),
             |state| self.offset + sample_time(state.samples.load(Ordering::Relaxed)),
         )
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.duration.saturating_sub(self.position())
+    }
+
+    pub fn buffering(&self) -> bool {
+        self.stream.as_ref().is_some_and(|stream| stream.buffering())
+    }
+
+    pub fn stream_started(&self) -> bool {
+        self.stream.as_ref().is_some_and(|stream| stream.started())
+    }
+
+    pub fn status_label(&self) -> String {
+        match &self.stream {
+            Some(stream) if stream.recovering() => "Восстанавливаем аудиопоток…".into(),
+            Some(stream) if !stream.buffering() => stream
+                .format()
+                .map_or_else(|| "Поток".into(), |format| format.label()),
+            Some(stream) => stream.starting_label().into(),
+            None => "Тестовый сигнал".into(),
+        }
+    }
+
+    pub fn slow_start_label(&self) -> Option<String> {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.slow_start_label())
     }
     pub fn paused(&self) -> bool {
         self.player.is_paused()
@@ -208,16 +294,33 @@ impl Audio {
 
     pub fn into_output(self) -> MixerDeviceSink {
         drop(self.player);
+        self.meter.reset();
         self.output
+    }
+    pub fn meter(&self) -> Arc<AudioMeter> {
+        self.meter.clone()
     }
     pub fn volume(&self, volume: f32) {
         self.player.set_volume(volume);
     }
-    pub fn toggle(&self) {
+    pub fn play(&self) {
         if self.paused() {
             self.player.play();
-        } else {
+        }
+    }
+
+    pub fn pause(&self) {
+        if !self.paused() {
             self.player.pause();
+            self.meter.reset();
+        }
+    }
+
+    pub fn toggle(&self) {
+        if self.paused() {
+            self.play();
+        } else {
+            self.pause();
         }
     }
 }

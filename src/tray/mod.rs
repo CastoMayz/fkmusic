@@ -16,10 +16,13 @@ pub enum Event {
     Quit,
 }
 
+use crate::desktop::IconVariant;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Playback {
     pub playing: bool,
     pub can_toggle: bool,
     pub can_go_back: bool,
     pub can_advance: bool,
+    pub icon: IconVariant,
 }

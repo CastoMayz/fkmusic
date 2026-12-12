@@ -6,61 +6,12 @@ use serde_json::json;
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use url::Url;
 
-use crate::{Message, Source, Track, youtube};
-
-#[derive(Debug, Deserialize)]
-pub struct Line {
-    pub text: String,
-    pub start_ms: Option<u64>,
-    pub end_ms: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Lyrics {
-    pub source: String,
-    pub lines: Vec<Line>,
-    pub url: Option<String>,
-}
-
-impl Lyrics {
-    fn prepared(mut self) -> Option<Self> {
-        self.lines.truncate(600);
-        for line in &mut self.lines {
-            line.text = line.text.trim().chars().take(1000).collect();
-        }
-        let timed = self.timed();
-        if timed {
-            self.lines.retain(|line| line.start_ms.is_some());
-            self.lines.sort_by_key(|line| line.start_ms);
-        }
-        if !timed {
-            while self.lines.last().is_some_and(|line| line.text.is_empty()) {
-                self.lines.pop();
-            }
-        }
-        (!self.lines.is_empty()).then_some(self)
-    }
-
-    pub fn timed(&self) -> bool {
-        self.lines
-            .iter()
-            .any(|line| line.start_ms.is_some() && !line.text.is_empty())
-    }
-
-    pub fn line_at(&self, position: Duration) -> Option<usize> {
-        let ms = u64::try_from(position.as_millis()).unwrap_or(u64::MAX);
-        let index = self.last_started(ms)?;
-        let line = &self.lines[index];
-        (!line.text.is_empty() && line.end_ms.is_none_or(|end| ms < end)).then_some(index)
-    }
-
-    pub fn last_started(&self, ms: u64) -> Option<usize> {
-        self.lines
-            .partition_point(|line| line.start_ms.is_some_and(|start| start <= ms))
-            .checked_sub(1)
-    }
-}
+use crate::{
+    desktop,
+    model::{Line, Lyrics, Track},
+    source::Source,
+    youtube,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -74,9 +25,9 @@ pub struct Lookup {
 pub struct State {
     track: Option<Track>,
     request: Option<Handle>,
-    pub generation: u64,
-    pub result: Option<Arc<Lookup>>,
-    pub follow: bool,
+    generation: u64,
+    result: Option<Arc<Lookup>>,
+    follow: bool,
 }
 
 impl State {
@@ -86,7 +37,47 @@ impl State {
             .is_some_and(|current| current.same(track))
     }
 
-    pub fn refresh(&mut self, source: &Source, track: Track) -> Task<Message> {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn following(&self) -> bool {
+        self.follow
+    }
+
+    pub fn toggle_follow(&mut self) {
+        self.follow = !self.follow;
+    }
+
+    pub fn pause_follow(&mut self) {
+        self.follow = false;
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.result.is_some()
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.result.as_deref().is_some_and(|result| result.error)
+    }
+
+    pub fn lyrics(&self) -> Option<&Lyrics> {
+        self.result
+            .as_deref()
+            .and_then(|result| result.lyrics.as_ref())
+    }
+
+    pub fn source_label(&self) -> Option<&str> {
+        self.lyrics()
+            .map(|lyrics| lyrics.source.as_str())
+            .filter(|source| !source.is_empty())
+    }
+
+    pub fn genius_url(&self, track: &Track) -> Url {
+        genius_url(track, self.result.as_deref())
+    }
+
+    pub fn refresh(&mut self, source: &Source, track: Track) -> Task<(u64, Arc<Lookup>)> {
         self.track = Some(track.clone());
         self.request = None;
         self.result = None;
@@ -96,7 +87,7 @@ impl State {
         let source = source.clone();
         let (task, handle) =
             Task::perform(async move { lookup(source, track).await }, move |result| {
-                Message::LyricsLoaded(generation, Arc::new(result))
+                (generation, Arc::new(result))
             })
             .abortable();
         self.request = Some(handle.abort_on_drop());
@@ -119,10 +110,10 @@ async fn lookup(source: Source, track: Track) -> Lookup {
         };
     }
     let native = timeout(Duration::from_secs(10), async {
-        if track.is_youtube() {
-            youtube::lyrics(&track.id).await
-        } else {
-            source.lyrics(&track).await
+        match track.platform() {
+            crate::model::Platform::YouTube => youtube::lyrics(&track.id).await,
+            crate::model::Platform::SoundCloud => Ok(None),
+            crate::model::Platform::Vk => source.lyrics(&track).await,
         }
     })
     .await;
@@ -154,23 +145,19 @@ async fn lookup(source: Source, track: Track) -> Lookup {
 }
 
 async fn external(track: &Track, timed_only: bool) -> Option<Lookup> {
-    let mut child = Command::new(if cfg!(target_os = "macos") {
-        crate::desktop::python("FKMUSIC_VK_PYTHON", "vk")
-    } else {
-        "python3".into()
-    })
-    .args([
-        "-I",
-        "-B",
-        "-c",
-        include_str!("../scripts/lyrics_bridge.py"),
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true)
-    .spawn()
-    .ok()?;
+    let mut child = Command::new(desktop::python("FKMUSIC_VK_PYTHON", "vk"))
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../scripts/lyrics_bridge.py"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
     let request = json!({"artist": track.artist, "title": track.title, "seconds": track.seconds, "timed_only": timed_only});
     let mut input = child.stdin.take()?;
     input.write_all(request.to_string().as_bytes()).await.ok()?;
@@ -279,14 +266,14 @@ mod tests {
     #[test]
     fn previous_tracks_cannot_replace_the_current_lyrics() {
         let mut state = State::default();
-        let mut tracks = crate::source::demo_tracks().into_iter();
+        let mut tracks = crate::model::demo_tracks().into_iter();
         let _first = state.refresh(&Source::Demo, tracks.next().unwrap());
-        let obsolete = state.generation;
+        let obsolete = state.generation();
         let _second = state.refresh(&Source::Demo, tracks.next().unwrap());
         state.complete(obsolete, Arc::new(Lookup::default()));
-        assert!(state.result.is_none());
+        assert!(!state.is_loaded());
         assert!(state.request.is_some());
-        state.complete(state.generation, Arc::new(Lookup::default()));
-        assert!(state.result.is_some());
+        state.complete(state.generation(), Arc::new(Lookup::default()));
+        assert!(state.is_loaded());
     }
 }

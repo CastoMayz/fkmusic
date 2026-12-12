@@ -1,3 +1,5 @@
+mod login;
+
 use std::{
     path::PathBuf,
     process::Stdio,
@@ -11,12 +13,17 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use url::Url;
 
 use crate::{
-    lyrics::Lyrics,
-    source::{AccountProfile, LibraryPage, PlaylistPage, SearchKind, SearchResults, VkPlaylist},
+    desktop,
+    model::{
+        AccountProfile, LibraryPage, Lyrics, PlaylistChange, PlaylistPage, SearchKind,
+        SearchResults, Track, VkPlaylist, WaveSettings,
+    },
 };
 
-pub const OWNER: &str = "youtube";
-pub const BROWSER_LOGIN_AVAILABLE: bool = cfg!(target_os = "linux");
+#[cfg(target_os = "macos")]
+pub use login::{run_clear_helper, run_helper};
+
+pub const BROWSER_LOGIN_AVAILABLE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 pub const LOGIN_REQUIRED: &str =
     "YouTube Music больше не принимает сохранённый вход. Войди через Google ещё раз.";
 
@@ -34,12 +41,12 @@ struct Reply<T> {
 
 async fn request<T: DeserializeOwned>(request: Value) -> Result<T, String> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut command = Command::new(crate::desktop::python("FKMUSIC_YOUTUBE_PYTHON", "youtube"));
+        let mut command = Command::new(desktop::python("FKMUSIC_YOUTUBE_PYTHON", "youtube"));
         #[cfg(target_os = "macos")]
         {
-            let mut paths: Vec<_> = crate::desktop::bundled_bin()
+            let mut paths: Vec<_> = desktop::bundled_bin()
                 .into_iter()
-                .chain([PathBuf::from(crate::desktop::HOMEBREW_BIN)])
+                .chain([PathBuf::from(desktop::HOMEBREW_BIN)])
                 .collect();
             if let Some(path) = std::env::var_os("PATH") {
                 paths.extend(std::env::split_paths(&path));
@@ -53,7 +60,7 @@ async fn request<T: DeserializeOwned>(request: Value) -> Result<T, String> {
                 "-I",
                 "-B",
                 "-c",
-                include_str!("../scripts/youtube_bridge.py"),
+                include_str!("../../scripts/youtube_bridge.py"),
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -95,33 +102,18 @@ async fn request<T: DeserializeOwned>(request: Value) -> Result<T, String> {
 }
 
 fn login_profile() -> Result<PathBuf, String> {
-    crate::library::default_dir().map(|directory| directory.join("youtube-login"))
+    desktop::data_dir().map(|directory| directory.join("youtube-login"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize)]
 struct LoginReply {
     session: Option<Value>,
     error: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
-pub async fn browser_login() -> Result<Option<Connection>, String> {
-    let output = Command::new("/usr/bin/python3")
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            include_str!("../scripts/youtube_login.py"),
-        ])
-        .arg(login_profile()?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|_| "Не удалось запустить системный Python для окна входа")?;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn finish_browser_login(output: std::process::Output) -> Result<Option<Connection>, String> {
     if !output.status.success() || output.stdout.len() > 256 * 1024 {
         return Err("Окно входа YouTube Music завершилось с ошибкой".into());
     }
@@ -136,7 +128,43 @@ pub async fn browser_login() -> Result<Option<Connection>, String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "linux")]
+pub async fn browser_login() -> Result<Option<Connection>, String> {
+    let output = Command::new("/usr/bin/python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../scripts/youtube_login.py"),
+        ])
+        .arg(login_profile()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| "Не удалось запустить системный Python для окна входа")?;
+    finish_browser_login(output).await
+}
+
+#[cfg(target_os = "macos")]
+pub async fn browser_login() -> Result<Option<Connection>, String> {
+    let executable = std::env::current_exe().map_err(|_| "Не удалось определить путь к fkmusic")?;
+    let output = Command::new(executable)
+        .arg("--youtube-login")
+        .arg(login_profile()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| "Не удалось открыть окно входа YouTube Music")?;
+    finish_browser_login(output).await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub async fn browser_login() -> Result<Option<Connection>, String> {
     Err("Для подключения аккаунта импортируй сессию из браузера".into())
 }
@@ -151,6 +179,34 @@ pub async fn connect(raw: String) -> Result<Connection, String> {
 
 pub async fn forget_login_profile() -> Result<(), String> {
     let profile = login_profile()?;
+    #[cfg(target_os = "macos")]
+    {
+        let store_profile = profile.clone();
+        let store_id = tokio::task::spawn_blocking(move || login::read_store_id(&store_profile))
+            .await
+            .map_err(|_| "Не удалось очистить профиль YouTube Music")?;
+        if let Some(store_id) = store_id {
+            let executable =
+                std::env::current_exe().map_err(|_| "Не удалось определить путь к fkmusic")?;
+            let status = tokio::time::timeout(
+                Duration::from_secs(6),
+                Command::new(executable)
+                    .arg("--youtube-login-clear")
+                    .arg(store_id)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .map_err(|_| "Не удалось вовремя очистить профиль входа YouTube Music")?
+            .map_err(|_| "Не удалось запустить очистку профиля входа YouTube Music")?;
+            if !status.success() {
+                return Err("Не удалось очистить профиль входа YouTube Music".into());
+            }
+        }
+    }
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(profile) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -194,24 +250,45 @@ pub async fn playlists(headers: Value) -> Result<PlaylistPage, String> {
     request(json!({"action": "playlists", "headers": headers})).await
 }
 
-pub async fn song_like(headers: Value, id: String, toggle: bool) -> Result<bool, String> {
-    request(json!({"action":"song_like", "headers":headers, "id":id, "toggle":toggle})).await
+pub async fn set_song_like(headers: Value, id: String, liked: bool) -> Result<bool, String> {
+    request(json!({"action":"song_like", "headers":headers, "id":id, "liked":liked})).await
+}
+
+pub async fn set_song_dislike(
+    headers: Value,
+    id: String,
+    disliked: bool,
+) -> Result<bool, String> {
+    request(json!({"action":"song_dislike", "headers":headers, "id":id, "disliked":disliked})).await
 }
 
 pub async fn liked_ids(headers: Value) -> Result<Vec<String>, String> {
     request(json!({"action":"liked_ids", "headers":headers})).await
 }
 
-pub async fn change_playlist(headers: Value, change: crate::PlaylistChange) -> Result<(), String> {
+pub async fn change_playlist(headers: Value, change: PlaylistChange) -> Result<(), String> {
     let payload = match change {
-        crate::PlaylistChange::Create(title) => json!({
+        PlaylistChange::Create(title) => json!({
             "action":"create_playlist", "headers":headers, "title":title,
         }),
-        crate::PlaylistChange::Add {
+        PlaylistChange::Add {
             playlist_id,
             track_id,
         } => json!({
             "action":"add_to_playlist", "headers":headers, "playlist":playlist_id, "id":track_id,
+        }),
+        PlaylistChange::Remove { playlist, track } => json!({
+            "action":"remove_from_playlist",
+            "headers":headers,
+            "playlist":playlist.id,
+            "id":track.id,
+            "item_id":track.playlist_item_id,
+        }),
+        PlaylistChange::Rename { playlist, title } => json!({
+            "action":"rename_playlist", "headers":headers, "playlist":playlist.id, "title":title,
+        }),
+        PlaylistChange::Delete { playlist } => json!({
+            "action":"delete_playlist", "headers":headers, "playlist":playlist.id,
         }),
     };
     if request::<bool>(payload).await? {
@@ -241,6 +318,30 @@ pub async fn playlist(
     .await
 }
 
+pub async fn wave_settings(headers: Option<Value>) -> Result<WaveSettings, String> {
+    request(json!({
+        "action": "wave_settings",
+        "headers": headers,
+    }))
+    .await
+}
+
+pub async fn wave(
+    headers: Option<Value>,
+    mood_params: Option<String>,
+    seed: Option<String>,
+    exclude: Vec<String>,
+) -> Result<Vec<Track>, String> {
+    request(json!({
+        "action": "wave",
+        "headers": headers,
+        "mood_params": mood_params,
+        "seed": seed,
+        "exclude": exclude,
+    }))
+    .await
+}
+
 #[derive(Default)]
 pub struct DirectPlayer {
     visitor: Mutex<Option<(String, Instant)>>,
@@ -262,7 +363,7 @@ impl DirectPlayer {
             .filter(|(_, started)| started.elapsed() < Duration::from_secs(30 * 60))
             .map(|(value, _)| value.clone());
         let reply = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(3),
             request::<DirectReply>(
                 json!({"action": "resolve_direct", "id": id, "visitor": visitor}),
             ),

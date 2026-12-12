@@ -1,12 +1,16 @@
 use iced::{Task, task::Handle};
 
 use crate::{
-    App, Message, Page, Track,
-    source::{ArtistPage, LibraryPage, PlaylistPage, VkArtist, VkPlaylist},
-    view,
+    model::{ArtistPage, LibraryPage, Page, Platform, PlaylistPage, Track, VkArtist, VkPlaylist},
+    youtube,
 };
 
-const POPULAR_PREVIEW: usize = 3;
+use super::{
+    App, Message,
+    transition::{OutgoingPage, PageTransition, track_list_id},
+};
+
+pub const POPULAR_PREVIEW: usize = 3;
 
 #[derive(Clone)]
 pub enum Target {
@@ -16,8 +20,11 @@ pub enum Target {
 }
 
 impl Target {
-    pub fn is_youtube(&self) -> bool {
-        matches!(self, Self::Playlist(playlist) if playlist.is_youtube())
+    pub fn platform(&self) -> Platform {
+        match self {
+            Self::Playlist(playlist) => playlist.platform(),
+            Self::Artist(artist) | Self::ArtistTracks(artist) => artist.platform,
+        }
     }
 }
 
@@ -36,48 +43,27 @@ pub enum Action {
     CancelPlay,
 }
 
-#[derive(Default)]
-pub struct Catalogue {
-    pub playlists: Option<PlaylistPage>,
-    pub playlist_request: Option<Handle>,
-    pub playlist_error: Option<String>,
-    origin: Option<Page>,
-    details: Vec<Detail>,
-    generation: u64,
-    nav_generation: u64,
-    playlist_generation: u64,
-}
-
 pub struct Detail {
     pub target: Target,
     pub profile: Option<ArtistPage>,
     pub tracks: Option<LibraryPage>,
     pub popular_expanded: bool,
-    artist_scroll: f32,
     pub error: Option<String>,
-    pub request: Option<Handle>,
+    pub loading: bool,
     pub pending_play: Option<Option<usize>>,
 }
 
 impl Detail {
-    fn new(target: Target) -> Self {
+    pub fn new(target: Target) -> Self {
         Self {
             target,
             profile: None,
             tracks: None,
             popular_expanded: false,
-            artist_scroll: 0.,
             error: None,
-            request: None,
+            loading: false,
             pending_play: None,
         }
-    }
-
-    fn cancel(&mut self) {
-        if let Some(request) = self.request.take() {
-            request.abort();
-        }
-        self.pending_play = None;
     }
 
     pub fn tracks(&self) -> &[Track] {
@@ -107,30 +93,115 @@ impl Detail {
     }
 }
 
+struct DetailEntry {
+    detail: Detail,
+    request: Option<Handle>,
+    artist_scroll: f32,
+}
+
+impl DetailEntry {
+    fn new(detail: Detail) -> Self {
+        Self {
+            detail,
+            request: None,
+            artist_scroll: 0.,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(request) = self.request.take() {
+            request.abort();
+        }
+        self.detail.loading = false;
+        self.detail.pending_play = None;
+    }
+}
+
+#[derive(Default)]
+pub struct Catalogue {
+    playlists: Option<PlaylistPage>,
+    playlist_request: Option<Handle>,
+    playlist_error: Option<String>,
+    origin: Option<Page>,
+    details: Vec<DetailEntry>,
+    generation: u64,
+    nav_generation: u64,
+    playlist_generation: u64,
+}
+
 impl Catalogue {
+    pub fn origin(&self) -> Option<Page> {
+        self.origin
+    }
+
+    pub fn has_playlists(&self) -> bool {
+        self.playlists.is_some()
+    }
+
+    pub fn playlist_items(&self) -> &[VkPlaylist] {
+        self.playlists
+            .as_ref()
+            .map_or(&[], |page| page.items.as_slice())
+    }
+
+    pub fn playlist_total(&self) -> Option<u32> {
+        self.playlists.as_ref().and_then(|page| page.total)
+    }
+
+    pub fn playlist_next_offset(&self) -> Option<u32> {
+        self.playlists.as_ref().and_then(|page| page.next_offset)
+    }
+
+    pub fn playlist_loading(&self) -> bool {
+        self.playlist_request.is_some()
+    }
+
+    pub fn playlist_error(&self) -> Option<&str> {
+        self.playlist_error.as_deref()
+    }
+
     pub fn detail(&self) -> Option<&Detail> {
-        self.details.last()
+        self.details.last().map(|entry| &entry.detail)
+    }
+
+    pub fn previous_detail(&self) -> Option<&Detail> {
+        self.details
+            .len()
+            .checked_sub(2)
+            .and_then(|index| self.details.get(index))
+            .map(|entry| &entry.detail)
     }
 
     pub fn has_personal_youtube_playlist(&self) -> bool {
-        self.details.iter().any(|detail| {
-            matches!(&detail.target, Target::Playlist(playlist)
+        self.details.iter().any(|entry| {
+            matches!(&entry.detail.target, Target::Playlist(playlist)
                 if playlist.is_youtube() && playlist.access_key.as_deref() == Some("personal"))
         })
     }
 
+    #[cfg(test)]
+    pub fn push_test_detail(&mut self, detail: Detail) {
+        self.details.push(DetailEntry::new(detail));
+    }
+
+    #[cfg(test)]
     pub fn view_key(&self) -> u64 {
         self.nav_generation
     }
 
     #[cfg(test)]
-    pub(crate) fn request_generation(&self) -> u64 {
+    pub fn request_generation(&self) -> u64 {
         self.generation
     }
 
+    #[cfg(test)]
+    pub fn top_artist_scroll(&self) -> f32 {
+        self.details.last().map_or(0., |entry| entry.artist_scroll)
+    }
+
     pub fn close_details(&mut self) {
-        for detail in &mut self.details {
-            detail.cancel();
+        for entry in &mut self.details {
+            entry.cancel();
         }
         self.details.clear();
         self.origin = None;
@@ -141,7 +212,7 @@ impl Catalogue {
     pub fn clear_vk(&mut self) {
         if self
             .detail()
-            .is_some_and(|detail| !detail.target.is_youtube())
+            .is_some_and(|detail| detail.target.platform().is_vk())
         {
             self.close_details();
         }
@@ -158,12 +229,17 @@ impl Catalogue {
     }
 
     pub fn update_track(&mut self, metadata: &Track) {
-        for detail in &mut self.details {
-            let profile = detail
+        for entry in &mut self.details {
+            let profile = entry
+                .detail
                 .profile
                 .iter_mut()
                 .flat_map(|profile| &mut profile.tracks);
-            let tracks = detail.tracks.iter_mut().flat_map(|page| &mut page.tracks);
+            let tracks = entry
+                .detail
+                .tracks
+                .iter_mut()
+                .flat_map(|page| &mut page.tracks);
             for track in profile.chain(tracks).filter(|track| track.same(metadata)) {
                 track.enrich(metadata);
             }
@@ -171,23 +247,89 @@ impl Catalogue {
     }
 
     pub fn cancel_play(&mut self) {
-        if let Some(detail) = self.details.last_mut() {
-            detail.pending_play = None;
+        if let Some(entry) = self.details.last_mut() {
+            entry.detail.pending_play = None;
+        }
+    }
+
+    pub fn is_open_playlist(&self, playlist: &VkPlaylist) -> bool {
+        matches!(
+            self.detail().map(|detail| &detail.target),
+            Some(Target::Playlist(current)) if current.same(playlist)
+        )
+    }
+
+    pub fn rename_playlist(&mut self, target: &VkPlaylist, title: &str) {
+        if let Some(page) = &mut self.playlists {
+            for item in &mut page.items {
+                if item.same(target) {
+                    item.title = title.into();
+                }
+            }
+        }
+        for entry in &mut self.details {
+            if let Target::Playlist(current) = &mut entry.detail.target
+                && current.same(target)
+            {
+                current.title = title.into();
+            }
+        }
+    }
+
+    pub fn remove_playlist_track(&mut self, target: &VkPlaylist, track: &Track) {
+        for entry in &mut self.details {
+            if let Target::Playlist(current) = &mut entry.detail.target
+                && current.same(target)
+                && let Some(page) = &mut entry.detail.tracks
+            {
+                let index = track
+                    .playlist_item_id
+                    .as_deref()
+                    .and_then(|item_id| {
+                        page.tracks
+                            .iter()
+                            .position(|row| row.playlist_item_id.as_deref() == Some(item_id))
+                    })
+                    .or_else(|| page.tracks.iter().position(|row| row.same(track)));
+                if let Some(index) = index {
+                    page.tracks.remove(index);
+                    if let Some(total) = &mut page.total {
+                        *total = total.saturating_sub(1);
+                    }
+                    if let Some(count) = &mut current.count {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
         }
     }
 }
 
 impl App {
+    pub(super) fn load_visible_vk_page(&mut self) -> Task<Message> {
+        match self.page {
+            Page::Home | Page::Music if self.vk_library.listing.is_none() => {
+                self.load_vk_library(0)
+            }
+            Page::Playlists
+                if self.source.has_vk_library() && !self.catalogue.has_playlists() =>
+            {
+                self.catalogue_action(Action::Playlists(0))
+            }
+            _ => Task::none(),
+        }
+    }
+
     pub(crate) fn catalogue_action(&mut self, action: Action) -> Task<Message> {
-        let youtube = match &action {
-            Action::Open(target) => target.is_youtube(),
-            Action::Playlists(..) | Action::PlaylistsLoaded(..) => false,
+        let requires_vk = match &action {
+            Action::Open(target) => target.platform().is_vk(),
+            Action::Playlists(..) | Action::PlaylistsLoaded(..) => true,
             _ => self
                 .catalogue
                 .detail()
-                .is_some_and(|detail| detail.target.is_youtube()),
+                .is_none_or(|detail| detail.target.platform().is_vk()),
         };
-        if !youtube && !self.source.has_vk_library() && !matches!(action, Action::Back) {
+        if requires_vk && !self.source.has_vk_library() && !matches!(action, Action::Back) {
             if let Action::PlaylistsLoaded(_, _, Err(error))
             | Action::ArtistLoaded(_, Err(error))
             | Action::TracksLoaded(_, _, Err(error)) = action
@@ -199,18 +341,19 @@ impl App {
         }
         match action {
             Action::Open(target) => {
-                if self.page == Page::Detail {
-                    if let Some(detail) = self.catalogue.details.last_mut() {
+                let outgoing = if self.page == Page::Detail {
+                    if let Some(entry) = self.catalogue.details.last_mut() {
                         if let (Target::Playlist(next), Target::Playlist(current)) =
-                            (&target, &detail.target)
+                            (&target, &entry.detail.target)
                             && next.same(current)
                         {
                             return Task::none();
                         }
                         if let Target::Artist(next) = &target
-                            && let Target::Artist(current) = &detail.target
+                            && let Target::Artist(current) = &entry.detail.target
                         {
-                            let current = detail
+                            let current = entry
+                                .detail
                                 .profile
                                 .as_ref()
                                 .map_or(current, |profile| &profile.artist);
@@ -220,24 +363,35 @@ impl App {
                                 return Task::none();
                             }
                         }
-                        detail.cancel();
+                        entry.cancel();
                         // Keep the previous page when opening another artist or release from it.
                         self.catalogue.generation = self.catalogue.generation.wrapping_add(1);
                     }
+                    OutgoingPage::PreviousDetail
                 } else {
+                    let from = self.page;
                     self.catalogue.close_details();
-                    self.catalogue.origin = Some(self.page);
+                    self.catalogue.origin = Some(from);
                     self.page = Page::Detail;
-                }
-                self.catalogue.details.push(Detail::new(target));
+                    OutgoingPage::Page(from)
+                };
+                self.catalogue
+                    .details
+                    .push(DetailEntry::new(Detail::new(target)));
                 self.catalogue.nav_generation = self.catalogue.nav_generation.wrapping_add(1);
+                if self.player_transition.is_none() {
+                    self.page_transition = Some(PageTransition::push(outgoing));
+                }
                 return Task::batch([self.catalogue_scroll(0.), self.load_catalogue_detail()]);
             }
             Action::Back => {
-                if let Some(mut detail) = self.catalogue.details.pop() {
-                    detail.cancel();
+                if let Some(mut entry) = self.catalogue.details.pop() {
+                    entry.cancel();
                     self.catalogue.generation = self.catalogue.generation.wrapping_add(1);
                     self.catalogue.nav_generation = self.catalogue.nav_generation.wrapping_add(1);
+                    self.page_transition = Some(PageTransition::pop(OutgoingPage::Detail(
+                        Box::new(entry.detail),
+                    )));
                 }
                 if self.catalogue.details.is_empty() {
                     let origin = self.catalogue.origin.take().unwrap_or(Page::Home);
@@ -248,8 +402,9 @@ impl App {
                 }
                 let offset = self
                     .catalogue
-                    .detail()
-                    .map_or(0., |detail| detail.artist_scroll);
+                    .details
+                    .last()
+                    .map_or(0., |entry| entry.artist_scroll);
                 return Task::batch([self.catalogue_scroll(offset), self.load_catalogue_detail()]);
             }
             Action::Playlists(offset) if self.catalogue.playlist_request.is_none() => {
@@ -288,26 +443,27 @@ impl App {
                 }
             }
             Action::ExpandPopular => {
-                if let Some(detail) = self.catalogue.details.last_mut()
-                    && matches!(detail.target, Target::Artist(_))
+                if let Some(entry) = self.catalogue.details.last_mut()
+                    && matches!(entry.detail.target, Target::Artist(_))
                 {
-                    detail.popular_expanded = !detail.popular_expanded;
+                    entry.detail.popular_expanded = !entry.detail.popular_expanded;
                 }
             }
             Action::ArtistScroll(offset) => {
-                if let Some(detail) = self.catalogue.details.last_mut()
-                    && matches!(detail.target, Target::Artist(_))
+                if let Some(entry) = self.catalogue.details.last_mut()
+                    && matches!(entry.detail.target, Target::Artist(_))
                 {
-                    detail.artist_scroll = offset;
+                    entry.artist_scroll = offset;
                 }
             }
             Action::LoadDetail => return self.load_catalogue_detail(),
             Action::ArtistLoaded(generation, result) if generation == self.catalogue.generation => {
-                if let Some(detail) = self.catalogue.details.last_mut() {
-                    detail.request = None;
+                if let Some(entry) = self.catalogue.details.last_mut() {
+                    entry.request = None;
+                    entry.detail.loading = false;
                     match result {
-                        Ok(profile) => detail.profile = Some(profile),
-                        Err(error) => detail.error = Some(error),
+                        Ok(profile) => entry.detail.profile = Some(profile),
+                        Err(error) => entry.detail.error = Some(error),
                     }
                 }
             }
@@ -315,26 +471,27 @@ impl App {
             Action::TracksLoaded(generation, offset, result)
                 if generation == self.catalogue.generation =>
             {
-                if let Some(detail) = self.catalogue.details.last_mut() {
-                    detail.request = None;
+                if let Some(entry) = self.catalogue.details.last_mut() {
+                    entry.request = None;
+                    entry.detail.loading = false;
                     match result {
                         Ok(page) => {
-                            if let Some(current) = &mut detail.tracks
+                            if let Some(current) = &mut entry.detail.tracks
                                 && offset != 0
                             {
                                 current.tracks.extend(page.tracks);
                                 current.next_offset = page.next_offset;
                                 current.total = page.total.or(current.total);
                             } else {
-                                detail.tracks = Some(page);
+                                entry.detail.tracks = Some(page);
                             }
-                            if detail.pending_play.is_some() {
+                            if entry.detail.pending_play.is_some() {
                                 return self.continue_playlist_playback();
                             }
                         }
                         Err(error) => {
-                            detail.error = Some(error);
-                            detail.pending_play = None;
+                            entry.detail.error = Some(error);
+                            entry.detail.pending_play = None;
                         }
                     }
                 }
@@ -348,26 +505,27 @@ impl App {
     fn catalogue_scroll(&mut self, offset: f32) -> Task<Message> {
         self.track_viewport = (0, 0);
         iced::widget::operation::scroll_to(
-            view::track_list_id(self.page),
+            track_list_id(self.page),
             iced::widget::scrollable::AbsoluteOffset { x: 0., y: offset },
         )
     }
 
     fn load_catalogue_detail(&mut self) -> Task<Message> {
-        let Some(detail) = self.catalogue.details.last_mut() else {
+        let Some(entry) = self.catalogue.details.last_mut() else {
             return Task::none();
         };
-        if detail.request.is_some() {
+        if entry.request.is_some() {
             return Task::none();
         }
-        let artist = match &detail.target {
-            Target::Playlist(_) | Target::ArtistTracks(_) if detail.tracks.is_none() => {
+        let artist = match &entry.detail.target {
+            Target::Playlist(_) | Target::ArtistTracks(_) if entry.detail.tracks.is_none() => {
                 return self.load_catalogue_tracks(0);
             }
-            Target::Artist(artist) if detail.profile.is_none() => artist.clone(),
+            Target::Artist(artist) if entry.detail.profile.is_none() => artist.clone(),
             _ => return Task::none(),
         };
-        detail.error = None;
+        entry.detail.error = None;
+        entry.detail.loading = true;
         self.catalogue.generation = self.catalogue.generation.wrapping_add(1);
         let generation = self.catalogue.generation;
         let source = self.source.clone();
@@ -376,155 +534,68 @@ impl App {
             move |result| Message::Catalogue(Action::ArtistLoaded(generation, result)),
         )
         .abortable();
-        detail.request = Some(handle);
+        entry.request = Some(handle);
         task
     }
 
     fn load_catalogue_tracks(&mut self, offset: u32) -> Task<Message> {
-        let Some(detail) = self.catalogue.details.last_mut() else {
+        let headers = self.youtube_headers();
+        let source = self.source.clone();
+        let Some(entry) = self.catalogue.details.last_mut() else {
             return Task::none();
         };
-        if detail.request.is_some() {
+        if entry.request.is_some() {
             return Task::none();
         }
-        let source = self.source.clone();
-        let headers = self.accounts.headers();
-        let target = detail.target.clone();
-        detail.error = None;
+        let target = entry.detail.target.clone();
+        entry.detail.error = None;
+        entry.detail.loading = true;
         self.catalogue.generation = self.catalogue.generation.wrapping_add(1);
         let generation = self.catalogue.generation;
         let (task, handle) = Task::perform(
             async move {
                 match target {
                     Target::Playlist(playlist) if playlist.is_youtube() => {
-                        crate::youtube::playlist(playlist, headers, offset).await
+                        youtube::playlist(playlist, headers, offset).await
                     }
                     Target::Playlist(playlist) => source.playlist_tracks(playlist, offset).await,
-                    Target::ArtistTracks(artist) => {
-                        let id = artist.id.ok_or("ВК не вернул ID исполнителя")?;
-                        source.artist_tracks(id, offset).await
-                    }
+                    Target::ArtistTracks(artist) => source.artist_tracks(artist, offset).await,
                     Target::Artist(_) => Err("Сначала открой все треки исполнителя".into()),
                 }
             },
             move |result| Message::Catalogue(Action::TracksLoaded(generation, offset, result)),
         )
         .abortable();
-        detail.request = Some(handle);
+        entry.request = Some(handle);
         task
     }
 
-    pub(crate) fn play_catalogue_list(&mut self, index: Option<usize>) -> Task<Message> {
-        let Some(detail) = self.catalogue.details.last_mut() else {
+    pub(super) fn play_catalogue_list(&mut self, index: Option<usize>) -> Task<Message> {
+        let Some(entry) = self.catalogue.details.last_mut() else {
             return Task::none();
         };
-        if matches!(detail.target, Target::Playlist(_)) {
-            detail.pending_play = Some(index);
+        if matches!(entry.detail.target, Target::Playlist(_)) {
+            entry.detail.pending_play = Some(index);
             return self.continue_playlist_playback();
         }
         self.play_page(index)
     }
 
     fn continue_playlist_playback(&mut self) -> Task<Message> {
-        let Some(detail) = self.catalogue.details.last_mut() else {
+        let Some(entry) = self.catalogue.details.last_mut() else {
             return Task::none();
         };
-        let next_offset = detail.tracks.as_ref().and_then(|tracks| tracks.next_offset);
+        let next_offset = entry
+            .detail
+            .tracks
+            .as_ref()
+            .and_then(|tracks| tracks.next_offset);
         if let Some(offset) = next_offset {
             return self.load_catalogue_tracks(offset);
         }
-        if let Some(index) = detail.pending_play.take() {
+        if let Some(index) = entry.detail.pending_play.take() {
             return self.play_page(index);
         }
         Task::none()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::source::{demo_playlist, demo_tracks};
-
-    #[test]
-    fn starting_a_playlist_waits_for_all_pages_and_preserves_selection() {
-        let mut app = App::new(true);
-        let mut tracks = demo_tracks();
-        let last = tracks.pop().unwrap();
-        let selected = tracks[1].clone();
-        let mut detail = Detail::new(Target::Playlist(demo_playlist("1", "Fixture", false)));
-        detail.tracks = Some(LibraryPage {
-            tracks,
-            next_offset: Some(2),
-            total: Some(3),
-        });
-        app.page = Page::Detail;
-        app.catalogue.details.push(detail);
-        drop(view::app(&app));
-
-        let _fetch = app.play_catalogue_list(Some(1));
-        assert!(app.track.is_none());
-        assert_eq!(app.catalogue.detail().unwrap().pending_play, Some(Some(1)));
-        let generation = app.catalogue.generation;
-        let _play = app.catalogue_action(Action::TracksLoaded(
-            generation,
-            2,
-            Ok(LibraryPage {
-                tracks: vec![last.clone()],
-                next_offset: None,
-                total: Some(3),
-            }),
-        ));
-
-        assert!(app.track.as_ref().unwrap().same(&selected));
-        assert!(app.queue.next_track().unwrap().same(&last));
-        assert_eq!(app.catalogue.detail().unwrap().pending_play, None);
-    }
-
-    #[test]
-    fn back_restores_artist_and_rejects_late_tracks_from_release() {
-        let mut app = App::new(true);
-        app.page = Page::Search;
-        let artist = demo_tracks()[0].artist_links().remove(0);
-        let _first = app.catalogue_action(Action::Open(Target::Artist(artist.clone())));
-        let generation = app.catalogue.generation;
-        let _loaded = app.catalogue_action(Action::ArtistLoaded(
-            generation,
-            Ok(ArtistPage {
-                artist,
-                bio: None,
-                tracks: demo_tracks().into_iter().cycle().take(6).collect(),
-                releases: vec![demo_playlist("2", "Fixture", true)],
-            }),
-        ));
-        assert_eq!(
-            app.catalogue.detail().unwrap().popular_tracks().len(),
-            POPULAR_PREVIEW
-        );
-        let _expanded = app.catalogue_action(Action::ExpandPopular);
-        assert_eq!(app.catalogue.detail().unwrap().popular_tracks().len(), 6);
-        let _scroll = app.catalogue_action(Action::ArtistScroll(130.));
-        let _second = app.catalogue_action(Action::Open(Target::Playlist(demo_playlist(
-            "2", "Fixture", true,
-        ))));
-        let stale = app.catalogue.generation;
-        let _back = app.catalogue_action(Action::Back);
-        let _ignored = app.catalogue_action(Action::TracksLoaded(
-            stale,
-            0,
-            Ok(LibraryPage {
-                tracks: demo_tracks(),
-                next_offset: None,
-                total: Some(3),
-            }),
-        ));
-
-        let detail = app.catalogue.detail().unwrap();
-        assert!(matches!(detail.target, Target::Artist(_)));
-        assert!(detail.tracks.is_none());
-        assert_eq!(detail.popular_tracks().len(), 6);
-        assert_eq!(detail.artist_scroll, 130.);
-        let _origin = app.catalogue_action(Action::Back);
-        assert_eq!(app.page, Page::Search);
-        assert!(app.catalogue.detail().is_none());
     }
 }

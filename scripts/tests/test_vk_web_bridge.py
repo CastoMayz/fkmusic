@@ -292,6 +292,13 @@ class WebTest(unittest.TestCase):
             "access_key": "album-key", "artwork": primary,
         })
 
+        large = "https://okcdn.ru/cover1200.jpg"
+        row["cover_url"] = primary
+        row["thumb"]["photo_1200"] = large
+        track, = web.track_items([row])
+        self.assertEqual(track["artwork"], primary)
+        self.assertEqual(track["artwork_alternates"], [large, alternate])
+
     def test_only_explicit_rejection_of_supplied_key_requests_refresh(self):
         website = self.website()
         website._request_music_key = "fixture-key"
@@ -414,6 +421,170 @@ class WebTest(unittest.TestCase):
             website.resolve_track(42, (42, 9))
         website.music_key.assert_not_called()
 
+    def test_cookie_roundtrip_preserves_login_subdomain_cookies(self):
+        website = self.website()
+        cookies = [
+            {"name": "p", "value": "login-cookie", "domain": ".login.vk.ru", "path": "/",
+             "secure": True, "expires": None, "domain_specified": True},
+            {"name": "l", "value": "login-com", "domain": ".login.vk.com", "path": "/",
+             "secure": True, "expires": None, "domain_specified": True},
+        ]
+        website.restore({"cookies": cookies})
+        self.assertEqual(website.cookies(), cookies)
+
+    def test_reload_status_3_refreshes_cookies_before_expiring_session(self):
+        website = self.website()
+        row = {"owner_id": 42, "id": 9, "url": "https://psv4.vkuseraudio.net/fixture.mp3"}
+        website.request = unittest.mock.Mock(side_effect=[
+            SimpleNamespace(text=json.dumps({"payload": [3, []]})),
+            SimpleNamespace(text=json.dumps({"payload": [0, [[row]]]})),
+        ])
+        website.music_key = unittest.mock.Mock(return_value="refreshed-key")
+        self.assertEqual(website.reload_rows(42, "reload_audios", "audio_ids", "42_9_"), [row])
+        website.music_key.assert_called_once_with(42)
+
+    def test_reload_status_4_falls_back_to_api_when_session_is_still_valid(self):
+        website = self.website()
+        url = "https://psv4.vkuseraudio.net/fixture.mp3"
+        audio_page = SimpleNamespace(
+            text='<script>vk = {id: 42, webToken: {is_anonym: false, access_token: "valid-key"}};</script>',
+            url="https://vk.ru/audio",
+        )
+        website.request = unittest.mock.Mock(side_effect=[
+            SimpleNamespace(text=json.dumps({"payload": [4, []]})),
+            audio_page,
+            SimpleNamespace(text=json.dumps({"payload": [4, []]})),
+        ])
+        website.api = unittest.mock.Mock(return_value=[{"owner_id": 42, "id": 9, "url": url}])
+        self.assertEqual(website.resolve_track(42, (42, 9)), [url])
+        self.assertEqual(website.request.call_count, 3)
+        website.api.assert_called_once_with("audio.getById", {"audios": "42_9", "access_token": "valid-key"})
+
+    def test_reload_status_3_expires_when_music_key_confirms_guest(self):
+        website = self.website()
+        website.request = unittest.mock.Mock(return_value=SimpleNamespace(text=json.dumps({"payload": [3, []]})))
+        website.music_key = unittest.mock.Mock(side_effect=web.SessionExpired("guest"))
+        with self.assertRaises(web.SessionExpired):
+            website.reload_rows(42, "reload_audios", "audio_ids", "42_9_")
+
+    def test_playlist_remove_rename_and_delete_validate_ownership(self):
+        website = self.website()
+        website.restore = unittest.mock.Mock()
+        website.music_key = unittest.mock.Mock(return_value="fixture-key")
+        session = {"web_session": {"owner": 42}}
+
+        website.api = unittest.mock.Mock(return_value=1)
+        with patch.object(web, "send") as send:
+            website.music({**session, "action": "remove_from_playlist", "playlist": "42_7", "track": "-22_9"})
+        website.api.assert_called_once_with(
+            "audio.removeFromPlaylist",
+            {"owner_id": 42, "playlist_id": 7, "audio_ids": "-22_9", "access_token": "fixture-key"},
+        )
+        self.assertEqual(send.call_args.args, ("playlist_changed",))
+
+        website.api = unittest.mock.Mock(side_effect=[
+            web.UnknownMethod("code 3"),
+            {"items": [{"owner_id": -22, "id": 9}, {"owner_id": -22, "id": 10}]},
+            1,
+        ])
+        with patch.object(web, "send") as send:
+            website.music({
+                **session, "action": "remove_from_playlist", "playlist": "42_7",
+                "track": "-22_9", "title": "Мой список",
+            })
+        self.assertEqual(website.api.call_args_list[-1].args, (
+            "audio.editPlaylist",
+            {"owner_id": 42, "playlist_id": 7, "audio_ids": "-22_10",
+             "access_token": "fixture-key", "title": "Мой список"},
+        ))
+        self.assertEqual(send.call_args.args, ("playlist_changed",))
+
+        website.api = unittest.mock.Mock(return_value=1)
+        with patch.object(web, "send") as send:
+            website.music({**session, "action": "rename_playlist", "playlist": "42_7", "title": "  Новое  "})
+        website.api.assert_called_once_with(
+            "audio.editPlaylist",
+            {"owner_id": 42, "playlist_id": 7, "title": "Новое", "access_token": "fixture-key"},
+        )
+        self.assertEqual(send.call_args.args, ("playlist_changed",))
+
+        website.api = unittest.mock.Mock(return_value=1)
+        with patch.object(web, "send") as send:
+            website.music({**session, "action": "delete_playlist", "playlist": "42_7"})
+        website.api.assert_called_once_with(
+            "audio.deletePlaylist",
+            {"owner_id": 42, "playlist_id": 7, "access_token": "fixture-key"},
+        )
+        self.assertEqual(send.call_args.args, ("playlist_changed",))
+
+        website.api = unittest.mock.Mock()
+        for action in ("remove_from_playlist", "rename_playlist", "delete_playlist"):
+            with self.assertRaises(web.WebError):
+                website.music({**session, "action": action, "playlist": "99_7", "track": "-22_9", "title": "X"})
+        website.api.assert_not_called()
+
+    def test_cookie_sync_drops_cookies_deleted_by_libcurl(self):
+        jar = CookieJar()
+
+        class FakeCookies:
+            def __init__(self, cookie_jar):
+                self.jar = cookie_jar
+
+            def update_cookies_from_curl(self, morsels):
+                for morsel in morsels:
+                    self.jar.set_cookie(morsel)
+
+        website = web.Website.__new__(web.Website)
+        website.http = SimpleNamespace(cookies=FakeCookies(jar))
+        website._install_cookie_sync()
+        website.restore({"cookies": [
+            {"name": "remixsid", "value": "old", "domain": ".vk.ru", "path": "/",
+             "secure": True, "expires": None, "domain_specified": True},
+            {"name": "p", "value": "login", "domain": ".login.vk.ru", "path": "/",
+             "secure": True, "expires": None, "domain_specified": True},
+        ]})
+        surviving = [c for c in jar if c.name == "p"]
+        website.http.cookies.update_cookies_from_curl(surviving)
+        self.assertEqual([(c["domain"], c["name"]) for c in website.cookies()],
+                         [(".login.vk.ru", "p")])
+
+    def test_restore_skips_expired_cookies(self):
+        website = self.website()
+        website.restore({"cookies": [
+            {"name": "httoken", "value": "stale", "domain": ".vk.ru", "path": "/",
+             "secure": True, "expires": 1, "domain_specified": True},
+            {"name": "remixsid", "value": "fresh", "domain": ".vk.ru", "path": "/",
+             "secure": True, "expires": None, "domain_specified": True},
+        ]})
+        self.assertEqual([c["name"] for c in website.cookies()], ["remixsid"])
+
+    def test_redirect_limit_allows_slogin_chain_and_stops_loops(self):
+        website = self.website()
+        hops = [
+            SimpleNamespace(content=b"", status_code=302, url=f"https://vk.ru/step{i}",
+                            headers={"Location": f"https://login.vk.ru/step{i + 1}"})
+            for i in range(7)
+        ]
+        hops.append(SimpleNamespace(content=b"ok", status_code=200, url="https://vk.ru/audio", headers={}))
+        website.http.request = unittest.mock.Mock(side_effect=hops)
+        response = website.request("GET", "https://vk.ru/audio", follow=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(website.http.request.call_count, 8)
+
+        website.http.request = unittest.mock.Mock(return_value=SimpleNamespace(
+            content=b"", status_code=302, url="https://vk.ru/",
+            headers={"Location": "https://login.vk.ru/?role=fast"}))
+        with self.assertRaisesRegex(web.WebError, "Слишком много переходов"):
+            website.request("GET", "https://vk.ru/audio", follow=True)
+
+    def test_id_vk_redirect_is_treated_as_expired_session(self):
+        website = self.website()
+        page = SimpleNamespace(text="<html></html>", url="https://id.vk.ru/auth?app_id=7913379")
+        rejection = SimpleNamespace(text='{"type":"error","error_code":""}')
+        website.request = unittest.mock.Mock(side_effect=[page, page, rejection])
+        with self.assertRaises(web.SessionExpired):
+            website.music_key(42)
+
     def test_unexpected_error_does_not_echo_credentials(self):
         output = io.StringIO()
         with (patch.object(web, "receive", return_value={"action": "search"}),
@@ -424,6 +595,84 @@ class WebTest(unittest.TestCase):
         reply = json.loads(output.getvalue())
         self.assertEqual(reply["event"], "error")
         self.assertNotIn("fixture-secret-token", output.getvalue())
+
+    def test_mix_settings_parses_categories_and_mix_passes_options_and_append(self):
+        website = self.website()
+        website.api = unittest.mock.Mock(return_value={
+            "settings": {
+                "mix_categories": [
+                    {
+                        "id": "mood",
+                        "title": "Настроение",
+                        "type": "single",
+                        "options": [
+                            {"id": "sad", "title": "Грустно", "selected": True},
+                            {"id": "happy", "title": "Радостно", "selected": False},
+                        ],
+                    }
+                ]
+            }
+        })
+        mix_id, categories = website.mix_settings("music-key")
+        self.assertEqual(mix_id, "vk_mix")
+        self.assertEqual(len(categories), 1)
+        self.assertEqual(categories[0]["id"], "mood")
+        self.assertFalse(categories[0]["multi"])
+        self.assertTrue(categories[0]["options"][0]["selected"])
+
+        self.assertEqual(
+            web.parse_mix_options({"mood": ["sad"], "bad key!": ["x"], "lang": ["ru"]}),
+            {"mood": ["sad"], "lang": ["ru"]},
+        )
+
+    def test_set_dislike_retries_invalid_param_variants_and_sends_event(self):
+        website = self.website()
+        website.music_key = unittest.mock.Mock(return_value="music-key")
+        calls = []
+
+        def fake_api(method, params):
+            calls.append((method, params))
+            if "audio_ids" in params:
+                raise web.InvalidParams("invalid audio_ids")
+            return 1
+
+        website.api = fake_api
+        result_add = website.set_dislike(
+            42,
+            {"owner": "100", "id": "200", "disliked": True, "account": "42"},
+        )
+        self.assertEqual(result_add, {"disliked": True})
+        self.assertEqual(
+            calls,
+            [
+                ("audio.addDislike", {"audio_ids": "100_200", "access_token": "music-key"}),
+                (
+                    "audio.addDislike",
+                    {"audio_owner_id": "100", "audio_id": "200", "access_token": "music-key"},
+                ),
+            ],
+        )
+
+        calls.clear()
+        website.restore = unittest.mock.Mock()
+        website.state = unittest.mock.Mock(return_value={"owner": 42, "cookies": []})
+        output = io.StringIO()
+        with patch.object(sys, "stdout", output):
+            website.music(
+                {
+                    "web_session": {"owner": 42, "cookies": []},
+                    "music_key": "music-key",
+                    "action": "dislike",
+                    "owner": "100",
+                    "id": "200",
+                    "disliked": False,
+                    "account": "42",
+                },
+            )
+        reply = json.loads(output.getvalue())
+        self.assertEqual(reply["event"], "dislike")
+        self.assertIs(reply["disliked"], False)
+        self.assertEqual(calls[0][0], "audio.removeDislike")
 
 
 if __name__ == "__main__":

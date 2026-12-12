@@ -2,7 +2,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from scripts.youtube_bridge import BridgeError, account, browser_headers, browser_login, create_client, dispatch, playlist, song_like
+from scripts.youtube_bridge import (
+    BridgeError,
+    account,
+    browser_headers,
+    browser_login,
+    create_client,
+    dispatch,
+    playlist,
+    song_dislike,
+    song_like,
+)
 from scripts.youtube_login import music_origin, session_config
 
 
@@ -90,6 +100,21 @@ class AccountTests(unittest.TestCase):
             with self.assertRaisesRegex(BridgeError, "ещё раз"):
                 create_client(headers)._send_request("browse", {})
 
+    def test_http_401_rechecks_account_before_expiring_the_session(self):
+        from ytmusicapi.exceptions import YTMusicServerError
+
+        headers = {"cookie": "__Secure-3PAPISID=test-value", "x-goog-visitor-id": "fixture"}
+        unauthorized = YTMusicServerError("Server returned HTTP 401: Unauthorized.\nInvalid")
+        with patch("ytmusicapi.YTMusic._send_request",
+                   side_effect=[unauthorized, browse_response("1")]) as send:
+            with self.assertRaisesRegex(BridgeError, "временно"):
+                create_client(headers)._send_request("browse", {})
+            self.assertEqual(send.call_args.args, ("account/account_menu", {}))
+        with patch("ytmusicapi.YTMusic._send_request",
+                   side_effect=[unauthorized, unauthorized]):
+            with self.assertRaisesRegex(BridgeError, "ещё раз"):
+                create_client(headers)._send_request("browse", {})
+
 
 class CollectionTests(unittest.TestCase):
     def test_only_owned_library_playlists_are_editable(self):
@@ -110,6 +135,48 @@ class CollectionTests(unittest.TestCase):
         api.add_playlist_items.assert_called_once_with("PLfixture", ["iJqfyf0tQ0E"], duplicates=True)
         with self.assertRaises(BridgeError):
             dispatch({**request, "playlist": "LM"})
+
+    @patch("scripts.youtube_bridge.create_client")
+    def test_removes_tracks_renames_and_deletes_youtube_playlists(self, client):
+        api = client.return_value
+        api.remove_playlist_items.return_value = "STATUS_SUCCEEDED"
+        api.edit_playlist.return_value = "STATUS_SUCCEEDED"
+        api.delete_playlist.return_value = "STATUS_SUCCEEDED"
+
+        self.assertIs(dispatch({
+            "action": "remove_from_playlist",
+            "playlist": "PLfixture",
+            "id": "iJqfyf0tQ0E",
+            "item_id": "set-video-1",
+        }), True)
+        api.remove_playlist_items.assert_called_once_with(
+            "PLfixture", [{"videoId": "iJqfyf0tQ0E", "setVideoId": "set-video-1"}]
+        )
+
+        api.remove_playlist_items.reset_mock()
+        api.get_playlist.return_value = {
+            "tracks": [{"videoId": "iJqfyf0tQ0E", "setVideoId": "set-video-2"}]
+        }
+        self.assertIs(dispatch({
+            "action": "remove_from_playlist",
+            "playlist": "PLfixture",
+            "id": "iJqfyf0tQ0E",
+        }), True)
+        api.remove_playlist_items.assert_called_once_with(
+            "PLfixture", [{"videoId": "iJqfyf0tQ0E", "setVideoId": "set-video-2"}]
+        )
+
+        self.assertIs(dispatch({
+            "action": "rename_playlist", "playlist": "PLfixture", "title": "  Renamed  "
+        }), True)
+        api.edit_playlist.assert_called_once_with("PLfixture", title="Renamed")
+
+        self.assertIs(dispatch({"action": "delete_playlist", "playlist": "PLfixture"}), True)
+        api.delete_playlist.assert_called_once_with("PLfixture")
+
+        for action in ("remove_from_playlist", "rename_playlist", "delete_playlist"):
+            with self.assertRaises(BridgeError):
+                dispatch({"action": action, "playlist": "LM", "id": "iJqfyf0tQ0E", "title": "X"})
 
     def test_toggle_uses_the_requested_tracks_current_rating(self):
         api = Mock()
@@ -135,3 +202,77 @@ class CollectionTests(unittest.TestCase):
         api.rate_song.return_value = {}
         self.assertIs(song_like(api, video, True), False)
         api.rate_song.assert_called_once_with(video, "INDIFFERENT")
+
+    def test_explicit_like_sets_rating_without_fetching_watch_playlist(self):
+        api = Mock()
+        video = "iJqfyf0tQ0E"
+        api.rate_song.return_value = {}
+        self.assertIs(song_like(api, video, False, liked=True), True)
+        self.assertIs(song_like(api, video, False, liked=False), False)
+        api.get_watch_playlist.assert_not_called()
+        api.get_liked_songs.assert_not_called()
+        self.assertEqual(
+            [call.args for call in api.rate_song.call_args_list],
+            [(video, "LIKE"), (video, "INDIFFERENT")],
+        )
+
+    def test_wave_settings_and_mood_wave_parse_watch_playlist_tracks(self):
+        from youtube_bridge import wave, wave_settings
+
+        api = Mock()
+        api.get_mood_categories.return_value = {
+            "Настроения и события": [
+                {"title": "Грустная", "params": "mood_sad_params"},
+                {"title": "Вечеринка", "params": "mood_party_params"},
+            ],
+        }
+        settings = wave_settings(api)
+        self.assertEqual(len(settings["categories"]), 1)
+        self.assertEqual(settings["categories"][0]["options"][0]["title"], "Грустная")
+
+        api.get_mood_playlists.return_value = [{"playlistId": "RDCLAK5uy_test123"}]
+        api.get_watch_playlist.return_value = {
+            "tracks": [
+                {
+                    "videoId": "I6OeAufKDBg",
+                    "title": "logical",
+                    "length": "3:52",
+                    "thumbnail": [{"url": "https://i.ytimg.com/vi/I6OeAufKDBg/hq720.jpg"}],
+                    "artists": [
+                        {"name": "Olivia Rodrigo", "id": "UCE5XNpliPM-SmyFEp61tL_g"},
+                        {"name": "Отметок \"Нравится\": 145 тыс.", "id": None},
+                    ],
+                }
+            ]
+        }
+        tracks = wave(api, mood_params="mood_sad_params")
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["seconds"], 232)
+        self.assertEqual(tracks[0]["artist"], "Olivia Rodrigo")
+        self.assertEqual(tracks[0]["artwork"], "https://i.ytimg.com/vi/I6OeAufKDBg/hq720.jpg")
+
+    def test_song_dislike_sets_dislike_and_indifferent_ratings(self):
+        api = Mock()
+        video = "iJqfyf0tQ0E"
+        api.rate_song.return_value = {}
+        self.assertIs(song_dislike(api, video, True), True)
+        self.assertIs(song_dislike(api, video, False), False)
+        self.assertEqual(
+            [call.args for call in api.rate_song.call_args_list],
+            [(video, "DISLIKE"), (video, "INDIFFERENT")],
+        )
+
+    def test_wave_filters_snippet_markers_only_on_word_boundaries(self):
+        from youtube_bridge import wave
+
+        api = Mock()
+        api.get_watch_playlist.return_value = {
+            "tracks": [
+                {"videoId": "aaaaaaaaaaa", "title": "Intro (Snippet)", "length": "0:35"},
+                {"videoId": "bbbbbbbbbbb", "title": "Сниппет альбома", "length": "0:40"},
+                {"videoId": "ccccccccccc", "title": "Новый снипет", "length": "0:42"},
+                {"videoId": "ddddddddddd", "title": "Sniper", "length": "3:12"},
+            ]
+        }
+        tracks = wave(api, seed="eeeeeee1234")
+        self.assertEqual([tr["id"] for tr in tracks], ["ddddddddddd"])

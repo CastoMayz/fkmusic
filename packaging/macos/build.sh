@@ -27,6 +27,7 @@ archive="fkmusic-macos-$arch.zip"
 mkdir -p "$app/Contents/MacOS" "$resources" "$root/target/macos"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/fkmusic" "$app/Contents/MacOS/fkmusic"
 install -m 644 "$root/packaging/macos/Info.plist" "$app/Contents/Info.plist"
+install -m 644 "$root/assets/fonts/manrope/OFL.txt" "$resources/Manrope-OFL.txt"
 if [ -f "$root/LICENSE" ]; then
     install -m 644 "$root/LICENSE" "$resources"
 fi

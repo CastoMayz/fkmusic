@@ -17,10 +17,31 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch(url, params=None):
+def fetch(url, params=None, *, browser=False):
     if params:
         url += "?" + urlencode(params)
-    request = Request(url, headers={"User-Agent": "fkmusic/0.2 (Linux desktop music player)"})
+    try:
+        from curl_cffi import requests
+        from curl_cffi.requests.exceptions import RequestException
+    except ImportError:
+        pass
+    else:
+        kwargs = {"allow_redirects": False, "timeout": 5}
+        if browser:
+            kwargs["impersonate"] = "chrome136"
+        else:
+            kwargs["headers"] = {"User-Agent": "fkmusic/0.2 (desktop music player)"}
+        try:
+            response = requests.get(url, **kwargs)
+        except RequestException as error:
+            raise OSError("Network request failed") from error
+        if not 200 <= response.status_code < 300:
+            raise OSError(f"HTTP {response.status_code}")
+        data = response.content
+        if len(data) > MAX_RESPONSE:
+            raise ValueError("Response too large")
+        return data.decode("utf-8")
+    request = Request(url, headers={"User-Agent": "fkmusic/0.2 (desktop music player)"})
     with build_opener(NoRedirect).open(request, timeout=4) as response:
         data = response.read(MAX_RESPONSE + 1)
     if len(data) > MAX_RESPONSE:
@@ -69,7 +90,7 @@ def plain_lines(raw):
 
 
 def genius(title, artist):
-    data = json.loads(fetch("https://genius.com/api/search/song", {"q": f"{artist} {title}"}))
+    data = json.loads(fetch("https://genius.com/api/search/song", {"q": f"{artist} {title}"}, browser=True))
     for section in data.get("response", {}).get("sections", []):
         for hit in section.get("hits", []):
             song = hit.get("result", {})
@@ -82,7 +103,7 @@ def genius(title, artist):
                 continue
             try:
                 parser = GeniusLyrics()
-                parser.feed(fetch(url.geturl()))
+                parser.feed(fetch(url.geturl(), browser=True))
                 lines = plain_lines("".join(parser.parts))
             except (OSError, ValueError):
                 lines = []
@@ -144,7 +165,7 @@ def lookup(title, artist, duration, timed_only=False):
     try:
         result = genius(title, artist)
     except (OSError, ValueError):
-        return {"lyrics": fallback or None, "error": not fallback}
+        return {"lyrics": fallback or None, "error": not fallback and lrclib_error}
     return {"lyrics": result if result.get("lines") else fallback or None,
             "url": result.get("url"), "error": not fallback and not result.get("lines") and lrclib_error}
 

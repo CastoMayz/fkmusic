@@ -826,6 +826,7 @@ dependencies = [
  "tokio",
  "tray-icon",
  "url",
+ "zbus",
 ]
 
 [[package]]

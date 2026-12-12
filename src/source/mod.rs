@@ -1,12 +1,15 @@
+pub mod soundcloud;
+pub mod wave;
+
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap, VecDeque},
     process::Stdio,
     sync::{Arc, Mutex as StateMutex, RwLock},
     time::{Duration, Instant},
 };
 
 use iced::futures::{SinkExt, channel::mpsc::Sender};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -16,8 +19,13 @@ use tokio::{
 use url::Url;
 
 use crate::{
+    desktop,
     keyring::{self, AccountKind},
-    lyrics::Lyrics,
+    model::{
+        AccountProfile, ArtistPage, FavoriteChange, LibraryPage, Lyrics, Platform, PlaylistChange,
+        PlaylistPage, SearchKind, SearchResults, Track, VkArtist, VkPlaylist, WaveCategory,
+        WaveSettings, checked_url, demo_playlist, demo_tracks, demo_wave_settings,
+    },
     youtube,
 };
 
@@ -25,87 +33,6 @@ const STREAM_ADDRESS_LIFETIME: Duration = Duration::from_secs(90);
 const RECENT_STREAMS: usize = 32;
 const MUSIC_KEY_LIFETIME: Duration = Duration::from_secs(120);
 const VK_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Track {
-    pub owner: String,
-    pub id: String,
-    pub title: String,
-    pub artist: String,
-    pub seconds: u32,
-    pub subtitle: Option<String>,
-    pub artwork: Option<String>,
-    #[serde(default, skip_serializing)]
-    pub artwork_alternates: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub album: Option<Box<VkPlaylist>>,
-    pub vk_liked: Option<bool>,
-    pub release_id: Option<String>,
-    #[serde(default)]
-    pub artists: Vec<VkArtist>,
-}
-
-impl Track {
-    pub fn same(&self, other: &Self) -> bool {
-        self.owner == other.owner && self.id == other.id
-    }
-
-    pub fn is_youtube(&self) -> bool {
-        self.owner == youtube::OWNER
-    }
-
-    pub fn vk_key(&self) -> String {
-        format!("{}_{}", self.owner, self.id)
-    }
-    pub fn title(&self) -> &str {
-        &self.title
-    }
-
-    pub fn byline(&self) -> String {
-        self.subtitle.as_ref().map_or_else(
-            || self.artist.clone(),
-            |subtitle| format!("{} · {subtitle}", self.artist),
-        )
-    }
-
-    pub fn artist_links(&self) -> Vec<VkArtist> {
-        if self.artists.is_empty() && !self.artist.trim().is_empty() {
-            return vec![VkArtist {
-                id: None,
-                name: self.artist.trim().into(),
-                artwork: None,
-            }];
-        }
-        self.artists.clone()
-    }
-
-    pub fn enrich(&mut self, metadata: &Self) {
-        if let Some(artwork) = &metadata.artwork {
-            if Some(artwork) != self.artwork.as_ref() || !metadata.artwork_alternates.is_empty() {
-                self.artwork_alternates
-                    .clone_from(&metadata.artwork_alternates);
-            }
-            self.artwork = Some(artwork.clone());
-        }
-        if let Some(album) = &metadata.album {
-            self.album = Some(album.clone());
-        }
-        self.subtitle = metadata.subtitle.clone().or(self.subtitle.take());
-        self.vk_liked = metadata.vk_liked.or(self.vk_liked);
-        self.release_id = metadata.release_id.clone().or(self.release_id.take());
-        if !metadata.artists.is_empty() {
-            self.artists.clone_from(&metadata.artists);
-        }
-    }
-
-    pub fn thumbnail(&self) -> Option<(&str, &[String])> {
-        Some((self.artwork.as_deref()?, &self.artwork_alternates))
-    }
-
-    fn valid(&self) -> bool {
-        self.owner.parse::<i64>().is_ok() && self.id.parse::<i64>().is_ok()
-    }
-}
 
 #[derive(Clone)]
 pub struct Session {
@@ -188,98 +115,17 @@ pub enum Source {
 #[derive(Clone, Default)]
 pub struct Vk(Arc<VkState>);
 
+const WAVE_SETTINGS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Default)]
 struct VkState {
     session: RwLock<Option<Arc<Session>>>,
     request: Mutex<()>,
     youtube_streams: StreamCache,
     youtube_direct: youtube::DirectPlayer,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct AccountProfile {
-    pub name: String,
-    pub artwork: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct LibraryPage {
-    pub tracks: Vec<Track>,
-    pub next_offset: Option<u32>,
-    pub total: Option<u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct VkPlaylist {
-    pub owner: String,
-    pub id: String,
-    pub title: String,
-    pub access_key: Option<String>,
-    pub description: Option<String>,
-    pub artwork: Option<String>,
-    pub subtitle: Option<String>,
-    pub count: Option<u32>,
-    pub year: Option<u32>,
-    pub kind: Option<String>,
-    pub editable: Option<bool>,
-}
-
-impl VkPlaylist {
-    pub fn is_youtube(&self) -> bool {
-        self.owner == youtube::OWNER
-    }
-
-    pub fn same(&self, other: &Self) -> bool {
-        self.owner == other.owner && self.id == other.id
-    }
-
-    pub fn is_album(&self) -> bool {
-        self.kind.as_deref() == Some("album")
-    }
-}
-
-#[derive(Clone, Deserialize)]
-pub struct PlaylistPage {
-    pub items: Vec<VkPlaylist>,
-    pub next_offset: Option<u32>,
-    pub total: Option<u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct VkArtist {
-    pub id: Option<String>,
-    pub name: String,
-    pub artwork: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct ArtistPage {
-    pub artist: VkArtist,
-    pub bio: Option<String>,
-    pub releases: Vec<VkPlaylist>,
-    pub tracks: Vec<Track>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SearchKind {
-    Tracks,
-    Artists,
-    Playlists,
-}
-
-#[derive(Clone)]
-pub enum SearchResults {
-    Tracks(Vec<Track>),
-    Artists(Vec<VkArtist>),
-    Playlists(Vec<VkPlaylist>),
-}
-
-#[derive(Clone, Deserialize)]
-pub struct FavoriteChange {
-    pub liked: bool,
-    pub owned_copy: Option<String>,
-    #[serde(default)]
-    pub removed: Vec<String>,
+    soundcloud_streams: StreamCache,
+    soundcloud_token: RwLock<Option<String>>,
+    wave_settings_cache: RwLock<HashMap<Platform, (Instant, WaveSettings)>>,
 }
 
 #[derive(Clone)]
@@ -312,6 +158,11 @@ enum Reply {
     },
     Tracks {
         tracks: Vec<Track>,
+        web_session: Option<Value>,
+    },
+    MixSettings {
+        mix_id: Option<String>,
+        categories: Vec<WaveCategory>,
         web_session: Option<Value>,
     },
     LibraryPage {
@@ -355,6 +206,10 @@ enum Reply {
         change: FavoriteChange,
         web_session: Option<Value>,
     },
+    Dislike {
+        disliked: bool,
+        web_session: Option<Value>,
+    },
     Stream {
         url: Option<String>,
         #[serde(default)]
@@ -384,7 +239,97 @@ impl Source {
     pub fn disconnect(&self) {
         if let Self::Vk(vk) = self {
             vk.replace(None);
+            self.invalidate_wave_settings(Platform::Vk);
         }
+    }
+
+    pub fn set_soundcloud_token(&self, token: Option<String>) {
+        if let Self::Vk(vk) = self {
+            *vk.0
+                .soundcloud_token
+                .write()
+                .expect("soundcloud token lock") = token;
+            self.invalidate_wave_settings(Platform::SoundCloud);
+        }
+    }
+
+    pub fn invalidate_wave_settings(&self, platform: Platform) {
+        if let Self::Vk(vk) = self {
+            vk.0.wave_settings_cache
+                .write()
+                .expect("wave settings cache lock")
+                .remove(&platform);
+        }
+    }
+
+    pub fn has_soundcloud(&self) -> bool {
+        match self {
+            Self::Vk(vk) => vk
+                .0
+                .soundcloud_token
+                .read()
+                .expect("soundcloud token lock")
+                .is_some(),
+            Self::Demo => false,
+        }
+    }
+
+    fn soundcloud_token(&self) -> Option<String> {
+        match self {
+            Self::Vk(vk) => vk
+                .0
+                .soundcloud_token
+                .read()
+                .expect("soundcloud token lock")
+                .clone(),
+            Self::Demo => None,
+        }
+    }
+
+    pub async fn soundcloud_connect(
+        &self,
+        raw: Option<String>,
+    ) -> Result<Option<soundcloud::Connection>, String> {
+        match raw {
+            Some(raw) => soundcloud::connect(raw).await.map(Some),
+            None => soundcloud::browser_login().await,
+        }
+    }
+
+    pub async fn soundcloud_restore(
+        &self,
+        session: Value,
+    ) -> Result<soundcloud::Connection, String> {
+        soundcloud::restore(session).await
+    }
+
+    pub async fn forget_soundcloud_profile(&self) -> Result<(), String> {
+        soundcloud::forget_login_profile().await
+    }
+
+    pub async fn soundcloud_library(
+        &self,
+        user_id: String,
+        offset: u32,
+    ) -> Result<LibraryPage, String> {
+        let token = self
+            .soundcloud_token()
+            .ok_or_else(|| soundcloud::LOGIN_REQUIRED.to_owned())?;
+        soundcloud::library(token, user_id, offset).await
+    }
+
+    pub async fn soundcloud_playlists(&self, user_id: String) -> Result<PlaylistPage, String> {
+        let token = self
+            .soundcloud_token()
+            .ok_or_else(|| soundcloud::LOGIN_REQUIRED.to_owned())?;
+        soundcloud::playlists(token, user_id).await
+    }
+
+    pub async fn soundcloud_liked_ids(&self) -> Result<Vec<String>, String> {
+        let token = self
+            .soundcloud_token()
+            .ok_or_else(|| soundcloud::LOGIN_REQUIRED.to_owned())?;
+        soundcloud::liked_ids(token).await
     }
 
     pub async fn restore_saved_session(&self) -> Result<Option<Session>, String> {
@@ -477,6 +422,33 @@ impl Source {
         }
     }
 
+    pub async fn set_vk_dislike(
+        &self,
+        track: Track,
+        disliked: bool,
+        account: String,
+    ) -> Result<bool, String> {
+        let Self::Vk(vk) = self else {
+            return Err("Для дизлайков в ВК войди по QR.".into());
+        };
+        match vk
+            .request(json!({
+                "action": "dislike",
+                "owner": track.owner,
+                "id": track.id,
+                "disliked": disliked,
+                "account": account,
+            }))
+            .await?
+        {
+            Reply::Dislike {
+                disliked: confirmed,
+                ..
+            } if confirmed == disliked => Ok(confirmed),
+            _ => Err("ВК не подтвердил изменение дизлайка.".into()),
+        }
+    }
+
     pub async fn vk_library(&self, offset: u32) -> Result<LibraryPage, String> {
         match self {
             Self::Demo => Ok(LibraryPage {
@@ -495,19 +467,59 @@ impl Source {
         }
     }
 
-    pub async fn change_vk_playlist(&self, change: crate::PlaylistChange) -> Result<(), String> {
+    pub async fn change_playlist(
+        &self,
+        platform: Platform,
+        change: PlaylistChange,
+    ) -> Result<(), String> {
+        if platform.is_soundcloud() {
+            let token = self
+                .soundcloud_token()
+                .ok_or_else(|| soundcloud::LOGIN_REQUIRED.to_owned())?;
+            return soundcloud::change_playlist(token, change).await;
+        }
         let Self::Vk(vk) = self else {
             return Err("Для плейлистов ВК войди по QR".into());
         };
         let request = match change {
-            crate::PlaylistChange::Create(title) => {
+            PlaylistChange::Create(title) => {
                 json!({"action":"create_playlist", "title":title})
             }
-            crate::PlaylistChange::Add {
+            PlaylistChange::Add {
                 playlist_id,
                 track_id,
             } => json!({
                 "action":"add_to_playlist", "playlist":playlist_id, "track":track_id,
+            }),
+            PlaylistChange::Remove {
+                playlist,
+                track,
+            } => {
+                let mut value = json!({
+                    "action":"remove_from_playlist",
+                    "playlist": format!("{}_{}", playlist.owner, playlist.id),
+                    "track": track.vk_key(),
+                    "title": playlist.title,
+                });
+                if let Some(description) = playlist.description {
+                    value["description"] = json!(description);
+                }
+                value
+            }
+            PlaylistChange::Rename { playlist, title } => {
+                let mut value = json!({
+                    "action":"rename_playlist",
+                    "playlist": format!("{}_{}", playlist.owner, playlist.id),
+                    "title": title,
+                });
+                if let Some(description) = playlist.description {
+                    value["description"] = json!(description);
+                }
+                value
+            }
+            PlaylistChange::Delete { playlist } => json!({
+                "action":"delete_playlist",
+                "playlist": format!("{}_{}", playlist.owner, playlist.id),
             }),
         };
         match vk.request(request).await? {
@@ -542,6 +554,9 @@ impl Source {
         playlist: VkPlaylist,
         offset: u32,
     ) -> Result<LibraryPage, String> {
+        if playlist.is_soundcloud() {
+            return soundcloud::playlist(playlist, self.soundcloud_token(), offset).await;
+        }
         let Self::Vk(vk) = self else {
             return self.vk_library(offset).await;
         };
@@ -553,6 +568,9 @@ impl Source {
     }
 
     pub async fn artist_page(&self, artist: VkArtist) -> Result<ArtistPage, String> {
+        if artist.is_soundcloud() {
+            return soundcloud::artist_page(artist).await;
+        }
         let Self::Vk(vk) = self else {
             return Ok(ArtistPage {
                 artist,
@@ -573,10 +591,15 @@ impl Source {
         }
     }
 
-    pub async fn artist_tracks(&self, id: String, offset: u32) -> Result<LibraryPage, String> {
+    pub async fn artist_tracks(&self, artist: VkArtist, offset: u32) -> Result<LibraryPage, String> {
+        if artist.is_soundcloud() {
+            let id = artist.id.ok_or("SoundCloud не вернул ID исполнителя")?;
+            return soundcloud::artist_tracks(id, offset).await;
+        }
         let Self::Vk(vk) = self else {
             return self.vk_library(offset).await;
         };
+        let id = artist.id.ok_or("ВК не вернул ID исполнителя")?;
         vk.track_page(
             json!({"action":"artist_tracks","id":id,"offset":offset}),
             offset,
@@ -584,7 +607,24 @@ impl Source {
         .await
     }
 
-    pub async fn search(&self, query: String, kind: SearchKind) -> Result<SearchResults, String> {
+    pub async fn search(
+        &self,
+        platform: Platform,
+        query: String,
+        kind: SearchKind,
+    ) -> Result<SearchResults, String> {
+        if platform == Platform::YouTube {
+            if self.is_demo() {
+                return Err("Поиск YouTube Music недоступен в демо".into());
+            }
+            return youtube::search(query, kind).await;
+        }
+        if platform.is_soundcloud() {
+            if self.is_demo() {
+                return Err("Поиск SoundCloud недоступен в демо".into());
+            }
+            return soundcloud::search(query, kind).await;
+        }
         if kind == SearchKind::Tracks {
             return self.search_tracks(query).await.map(SearchResults::Tracks);
         }
@@ -647,25 +687,122 @@ impl Source {
         }
     }
 
-    pub async fn mix(&self, seed: Option<Track>) -> Result<Vec<Track>, String> {
-        match self {
-            Self::Demo => Ok(demo_tracks()),
-            Self::Vk(vk) => {
-                let seed = seed.map(|track| json!({"owner": track.owner, "id": track.id}));
-                match vk.request(json!({"action":"mix", "seed":seed})).await? {
-                    Reply::Tracks { mut tracks, .. } => {
-                        tracks.retain(Track::valid);
-                        Ok(tracks)
-                    }
-                    _ => Err("Неожиданный ответ VK Микса".into()),
-                }
+    pub async fn wave_settings(
+        &self,
+        platform: Platform,
+        youtube_headers: Option<Value>,
+    ) -> Result<WaveSettings, String> {
+        let settings = match platform {
+            Platform::YouTube => youtube::wave_settings(youtube_headers).await?,
+            Platform::SoundCloud => soundcloud::wave_settings(self.soundcloud_token()).await?,
+            Platform::Vk => match self {
+                Self::Demo => demo_wave_settings(),
+                Self::Vk(vk) => match vk.request(json!({"action": "mix_settings"})).await? {
+                    Reply::MixSettings {
+                        mix_id, categories, ..
+                    } => WaveSettings { mix_id, categories },
+                    _ => return Err("Неожиданный ответ настроек VK Микса".into()),
+                },
+            },
+        };
+        if let Self::Vk(vk) = self {
+            vk.0.wave_settings_cache
+                .write()
+                .expect("wave settings cache lock")
+                .insert(platform, (Instant::now(), settings.clone()));
+        }
+        Ok(settings)
+    }
+
+    pub async fn cached_wave_settings(
+        &self,
+        platform: Platform,
+        youtube_headers: Option<Value>,
+    ) -> Result<WaveSettings, String> {
+        if let Self::Vk(vk) = self {
+            let cached = vk
+                .0
+                .wave_settings_cache
+                .read()
+                .expect("wave settings cache lock")
+                .get(&platform)
+                .and_then(|(at, settings)| {
+                    (at.elapsed() < WAVE_SETTINGS_CACHE_TTL).then(|| settings.clone())
+                });
+            if let Some(settings) = cached {
+                return Ok(settings);
             }
+        }
+        self.wave_settings(platform, youtube_headers).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wave(
+        &self,
+        platform: Platform,
+        seed: Option<Track>,
+        mix_id: Option<String>,
+        options: BTreeMap<String, Vec<String>>,
+        append: bool,
+        youtube_headers: Option<Value>,
+        soundcloud_user_id: Option<String>,
+        exclude: Vec<String>,
+    ) -> Result<Vec<Track>, String> {
+        match platform {
+            Platform::YouTube => {
+                let mood_params = options.values().flatten().next().cloned();
+                let seed_id = seed
+                    .filter(|track| track.is_youtube())
+                    .map(|track| track.id);
+                youtube::wave(youtube_headers, mood_params, seed_id, exclude).await
+            }
+            Platform::SoundCloud => {
+                let option_id = options.values().flatten().next().cloned();
+                let seed_id = seed
+                    .filter(|track| track.is_soundcloud())
+                    .map(|track| track.id);
+                soundcloud::wave(
+                    self.soundcloud_token(),
+                    soundcloud_user_id,
+                    option_id,
+                    seed_id,
+                    exclude,
+                )
+                .await
+            }
+            Platform::Vk => match self {
+                Self::Demo => Ok(demo_tracks()),
+                Self::Vk(vk) => {
+                    let seed = seed
+                        .filter(|track| track.platform().is_vk())
+                        .map(|track| json!({"owner": track.owner, "id": track.id}));
+                    let mut payload = json!({
+                        "action": "mix",
+                        "seed": seed,
+                        "append": append,
+                    });
+                    if let Some(mix_id) = mix_id {
+                        payload["mix_id"] = json!(mix_id);
+                    }
+                    if !options.is_empty() {
+                        payload["options"] = json!(options);
+                    }
+                    match vk.request(payload).await? {
+                        Reply::Tracks { mut tracks, .. } => {
+                            tracks.retain(Track::valid);
+                            Ok(tracks)
+                        }
+                        _ => Err("Неожиданный ответ VK Микса".into()),
+                    }
+                }
+            },
         }
     }
 
     pub fn cached_stream(&self, track: &Track) -> Vec<Url> {
         match self {
             Self::Vk(vk) if track.is_youtube() => vk.0.youtube_streams.cached_stream(track),
+            Self::Vk(vk) if track.is_soundcloud() => vk.0.soundcloud_streams.cached_stream(track),
             Self::Vk(vk) => vk
                 .session()
                 .map(|session| session.streams.cached_stream(track))
@@ -678,6 +815,8 @@ impl Source {
         if let Self::Vk(vk) = self {
             if track.is_youtube() {
                 vk.0.youtube_streams.prefer_stream(track, address);
+            } else if track.is_soundcloud() {
+                vk.0.soundcloud_streams.prefer_stream(track, address);
             } else if let Some(session) = vk.session() {
                 session.streams.prefer_stream(track, address);
             }
@@ -705,6 +844,17 @@ impl Source {
         if track.is_youtube() {
             let urls = youtube::resolve(&track.id).await?;
             vk.0.youtube_streams.remember_stream(&track, &urls);
+            return Ok((urls, None));
+        }
+        if track.is_soundcloud() {
+            let token = vk
+                .0
+                .soundcloud_token
+                .read()
+                .expect("soundcloud token lock")
+                .clone();
+            let urls = soundcloud::resolve(&track.id, token).await?;
+            vk.0.soundcloud_streams.remember_stream(&track, &urls);
             return Ok((urls, None));
         }
         if !track.valid() {
@@ -848,12 +998,18 @@ impl Vk {
                 Some("library") => return Err("Для библиотеки ВК войди по QR.".into()),
                 Some(
                     "playlists" | "playlist_tracks" | "artist" | "artist_tracks" | "search_artists"
-                    | "search_playlists" | "create_playlist" | "add_to_playlist",
+                    | "search_playlists"
+                    | "create_playlist"
+                    | "add_to_playlist"
+                    | "remove_from_playlist"
+                    | "rename_playlist"
+                    | "delete_playlist",
                 ) => {
                     return Err("Для плейлистов и исполнителей ВК войди по QR.".into());
                 }
                 Some("mix") => return Err("Для VK Микса войди по QR.".into()),
                 Some("favorite") => return Err("Для сохранения треков войди в ВК по QR.".into()),
+                Some("dislike") => return Err("Для дизлайков в ВК войди по QR.".into()),
                 _ => {}
             }
         }
@@ -871,7 +1027,9 @@ impl Vk {
                         | "artist"
                         | "artist_tracks"
                         | "mix"
+                        | "mix_settings"
                         | "lyrics"
+                        | "dislike"
                 )
             );
         tokio::time::timeout(VK_REQUEST_TIMEOUT, async {
@@ -939,95 +1097,191 @@ impl Vk {
         Err("ВК отклонил ключ музыки после обновления. Попробуй ещё раз.".into())
     }
 
-    async fn exchange(&self, session: &Arc<Session>, mut request: Value) -> Result<Reply, String> {
-        request.as_object_mut().expect("request object").extend(
-            session
-                .credentials
-                .as_object()
-                .expect("credentials object")
-                .clone(),
-        );
-        let mut bridge = Bridge::start(session.web)?;
-        bridge.send(request).await?;
-        let response = bridge.reply().await?;
-        let updated = match &response {
-            Reply::Tracks { web_session, .. }
-            | Reply::LibraryPage { web_session, .. }
-            | Reply::Playlists { web_session, .. }
-            | Reply::PlaylistChanged { web_session }
-            | Reply::Artist { web_session, .. }
-            | Reply::Artists { web_session, .. }
-            | Reply::Profile { web_session, .. }
-            | Reply::MusicAccess { web_session, .. }
-            | Reply::Lyrics { web_session, .. }
-            | Reply::Favorite { web_session, .. }
-            | Reply::Stream { web_session, .. } => web_session,
-            _ => &None,
-        };
-        let updated = updated
-            .as_ref()
-            .filter(|web| *web != &session.credentials["web_session"]);
-        let refreshed = if let Some(web_session) = updated {
-            let mut current = self.0.session.write().expect("session lock");
-            if current
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, session))
-            {
-                let refreshed = Arc::new(Session {
-                    credentials: json!({"web_session": web_session}),
-                    web: true,
-                    streams: session.streams.clone(),
-                    music_access: session.music_access.clone(),
+    async fn exchange(&self, session: &Arc<Session>, request: Value) -> Result<Reply, String> {
+        let mut active_session = session.clone();
+        for attempt in 0..2 {
+            let mut payload = request.clone();
+            payload.as_object_mut().expect("request object").extend(
+                active_session
+                    .credentials
+                    .as_object()
+                    .expect("credentials object")
+                    .clone(),
+            );
+            let mut bridge = Bridge::start(active_session.web)?;
+            bridge.send(payload).await?;
+            let response = bridge.reply().await?;
+            let updated = match &response {
+                Reply::Tracks { web_session, .. }
+                | Reply::MixSettings { web_session, .. }
+                | Reply::LibraryPage { web_session, .. }
+                | Reply::Playlists { web_session, .. }
+                | Reply::PlaylistChanged { web_session }
+                | Reply::Artist { web_session, .. }
+                | Reply::Artists { web_session, .. }
+                | Reply::Profile { web_session, .. }
+                | Reply::MusicAccess { web_session, .. }
+                | Reply::Lyrics { web_session, .. }
+                | Reply::Favorite { web_session, .. }
+                | Reply::Dislike { web_session, .. }
+                | Reply::Stream { web_session, .. } => web_session,
+                _ => &None,
+            };
+            let before = &active_session.credentials["web_session"];
+            let updated = updated.as_ref().filter(|web| *web != before);
+            let refreshed = if let Some(web_session) = updated {
+                let mut current = self.0.session.write().expect("session lock");
+                let refreshed = current.as_ref().and_then(|active| {
+                    let next_web = if Arc::ptr_eq(active, &active_session) {
+                        Some(web_session.clone())
+                    } else if Arc::ptr_eq(&active.music_access, &active_session.music_access) {
+                        merge_web_session(&active.credentials["web_session"], before, web_session)
+                    } else {
+                        None
+                    };
+                    next_web.map(|merged| {
+                        Arc::new(Session {
+                            credentials: json!({"web_session": merged}),
+                            web: true,
+                            streams: active.streams.clone(),
+                            music_access: active.music_access.clone(),
+                        })
+                    })
                 });
-                *current = Some(refreshed.clone());
-                Some(refreshed)
+                if let Some(refreshed) = &refreshed {
+                    *current = Some(refreshed.clone());
+                }
+                refreshed
             } else {
                 None
+            };
+            if let Some(refreshed) = refreshed {
+                let vk = self.clone();
+                tokio::spawn(async move {
+                    let _guard = vk.0.request.lock().await;
+                    // A logout or a newer cookie response may have arrived in the meantime.
+                    if vk
+                        .session()
+                        .is_some_and(|active| Arc::ptr_eq(&active, &refreshed))
+                    {
+                        let _ = keyring::save(
+                            AccountKind::Vk,
+                            &refreshed.credentials["web_session"],
+                        )
+                        .await;
+                    }
+                });
+            }
+            match response {
+                Reply::Expired => {
+                    let _guard = self.0.request.lock().await;
+                    let (expired, newer) = {
+                        let mut current = self.0.session.write().expect("session lock");
+                        match current.as_ref() {
+                            Some(active) if Arc::ptr_eq(active, &active_session) => {
+                                *current = None;
+                                (true, None)
+                            }
+                            Some(active)
+                                if attempt == 0
+                                    && Arc::ptr_eq(
+                                        &active.music_access,
+                                        &active_session.music_access,
+                                    ) =>
+                            {
+                                (false, Some(active.clone()))
+                            }
+                            _ => (false, None),
+                        }
+                    };
+                    if let Some(newer) = newer {
+                        active_session = newer;
+                        continue;
+                    }
+                    if expired && active_session.web {
+                        let _ = keyring::clear(AccountKind::Vk).await;
+                    }
+                    return Err(if expired {
+                        "Сессия ВК истекла. Войди снова."
+                    } else {
+                        "ВК отклонил запрос из предыдущей сессии. Попробуй ещё раз."
+                    }
+                    .into());
+                }
+                Reply::Error { message } => return Err(message),
+                reply => return Ok(reply),
+            }
+        }
+        Err("ВК отклонил запрос из предыдущей сессии. Попробуй ещё раз.".into())
+    }
+}
+
+fn cookie_key(cookie: &Value) -> Option<(&str, &str, &str)> {
+    Some((
+        cookie.get("domain")?.as_str()?,
+        cookie.get("path")?.as_str()?,
+        cookie.get("name")?.as_str()?,
+    ))
+}
+
+/// Applies only the cookie changes produced by one bridge call (`before` -> `after`)
+/// onto a concurrently updated `active` session, so parallel requests do not overwrite
+/// or drop each other's refreshed VK cookies.
+fn merge_web_session(active: &Value, before: &Value, after: &Value) -> Option<Value> {
+    if active.get("owner") != before.get("owner") || active.get("owner") != after.get("owner") {
+        return None;
+    }
+    let active_cookies = active.get("cookies")?.as_array()?;
+    let before_cookies = before.get("cookies")?.as_array()?;
+    let after_cookies = after.get("cookies")?.as_array()?;
+
+    let mut merged = active_cookies.clone();
+    let mut changed = false;
+
+    for cookie in after_cookies {
+        let Some(key) = cookie_key(cookie) else {
+            continue;
+        };
+        let previous = before_cookies
+            .iter()
+            .find(|item| cookie_key(item) == Some(key));
+        if previous == Some(cookie) {
+            continue;
+        }
+        if let Some(slot) = merged.iter_mut().find(|item| cookie_key(item) == Some(key)) {
+            if *slot != *cookie {
+                *slot = cookie.clone();
+                changed = true;
             }
         } else {
-            None
-        };
-        if let Some(refreshed) = refreshed {
-            let vk = self.clone();
-            tokio::spawn(async move {
-                let _guard = vk.0.request.lock().await;
-                // A logout or a newer cookie response may have arrived in the meantime.
-                if vk
-                    .session()
-                    .is_some_and(|active| Arc::ptr_eq(&active, &refreshed))
-                {
-                    let _ =
-                        keyring::save(AccountKind::Vk, &refreshed.credentials["web_session"]).await;
-                }
-            });
-        }
-        match response {
-            Reply::Expired => {
-                let _guard = self.0.request.lock().await;
-                let expired = {
-                    let mut current = self.0.session.write().expect("session lock");
-                    let expired = current
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, session));
-                    if expired {
-                        *current = None;
-                    }
-                    expired
-                };
-                if expired && session.web {
-                    let _ = keyring::clear(AccountKind::Vk).await;
-                }
-                Err(if expired {
-                    "Сессия ВК истекла. Войди снова."
-                } else {
-                    "ВК отклонил запрос из предыдущей сессии. Попробуй ещё раз."
-                }
-                .into())
-            }
-            Reply::Error { message } => Err(message),
-            reply => Ok(reply),
+            merged.push(cookie.clone());
+            changed = true;
         }
     }
+
+    for previous in before_cookies {
+        let Some(key) = cookie_key(previous) else {
+            continue;
+        };
+        let still_present = after_cookies
+            .iter()
+            .any(|item| cookie_key(item) == Some(key));
+        if !still_present
+            && let Some(index) = merged
+                .iter()
+                .position(|item| cookie_key(item) == Some(key) && item == previous)
+        {
+            merged.remove(index);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    let mut next = active.clone();
+    next["cookies"] = Value::Array(merged);
+    Some(next)
 }
 
 struct Bridge {
@@ -1038,16 +1292,16 @@ struct Bridge {
 
 impl Bridge {
     fn start(web: bool) -> Result<Self, String> {
-        let mut child = Command::new(crate::desktop::python("FKMUSIC_VK_PYTHON", "vk"))
+        let mut child = Command::new(desktop::python("FKMUSIC_VK_PYTHON", "vk"))
             .args([
                 "-I",
                 "-B",
                 "-u",
                 "-c",
                 if web {
-                    include_str!("../scripts/vk_web_bridge.py")
+                    include_str!("../../scripts/vk_web_bridge.py")
                 } else {
-                    include_str!("../scripts/vk_bridge.py")
+                    include_str!("../../scripts/vk_bridge.py")
                 },
             ])
             .stdin(Stdio::piped())
@@ -1086,91 +1340,55 @@ impl Bridge {
     }
 }
 
-pub(crate) fn checked_artwork(raw: &str) -> Option<Url> {
-    checked_url_for(
-        raw,
-        &[
-            "vkuserphoto.ru",
-            "vkuserphoto.com",
-            "ytimg.com",
-            "ggpht.com",
-            "googleusercontent.com",
-        ],
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn checked_url(raw: &str) -> Option<Url> {
-    checked_url_for(raw, &[])
-}
-
-fn checked_url_for(raw: &str, additional_domains: &[&str]) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    let host = url.host_str()?;
-    let trusted = [
-        "vk.com",
-        "vk.ru",
-        "vkuseraudio.ru",
-        "vkuseraudio.com",
-        "vkuseraudio.net",
-        "userapi.com",
-        "vk-cdn.net",
-        "vkuser.net",
-        "okcdn.ru",
-    ];
-    (url.scheme() == "https"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-        && trusted
-            .into_iter()
-            .chain(additional_domains.iter().copied())
-            .any(|base| {
-                host == base
-                    || host
-                        .strip_suffix(base)
-                        .is_some_and(|left| left.ends_with('.'))
-            }))
-    .then_some(url)
-}
-
-pub fn demo_tracks() -> Vec<Track> {
-    ["Синий час", "Медленный свет", "После дождя"]
-        .into_iter()
-        .enumerate()
-        .map(|(index, title)| Track {
-            owner: "0".into(),
-            id: index.to_string(),
-            title: title.into(),
-            artist: "Тестовые сигналы".into(),
-            seconds: 24,
-            subtitle: None,
-            artwork: None,
-            artwork_alternates: Vec::new(),
-            album: None,
-            vk_liked: None,
-            release_id: None,
-            artists: vec![VkArtist {
-                id: Some("demo".into()),
-                name: "Тестовые сигналы".into(),
-                artwork: None,
-            }],
+    fn cookie(domain: &str, name: &str, value: &str) -> Value {
+        json!({
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": "/",
+            "secure": true,
+            "expires": null,
+            "domain_specified": domain.starts_with('.'),
         })
-        .collect()
-}
+    }
 
-pub(crate) fn demo_playlist(id: &str, title: &str, album: bool) -> VkPlaylist {
-    VkPlaylist {
-        owner: "0".into(),
-        id: id.into(),
-        title: title.into(),
-        access_key: None,
-        description: None,
-        artwork: None,
-        subtitle: album.then(|| "Тестовые сигналы".into()),
-        count: Some(3),
-        year: album.then_some(2026),
-        kind: album.then(|| "album".into()),
-        editable: None,
+    #[test]
+    fn merge_web_session_preserves_parallel_cookie_updates() {
+        let before = json!({
+            "owner": 42,
+            "cookies": [
+                cookie(".vk.ru", "remixsid", "old-sid"),
+                cookie(".login.vk.ru", "p", "old-p"),
+            ],
+        });
+        let active = json!({
+            "owner": 42,
+            "cookies": [
+                cookie(".vk.ru", "remixsid", "new-sid"),
+                cookie(".login.vk.ru", "p", "old-p"),
+            ],
+        });
+        let after = json!({
+            "owner": 42,
+            "cookies": [
+                cookie(".vk.ru", "remixsid", "old-sid"),
+                cookie(".login.vk.ru", "p", "new-p"),
+                cookie(".vk.ru", "remixnsid", "fresh"),
+            ],
+        });
+        let merged = merge_web_session(&active, &before, &after).expect("merged session");
+        assert_eq!(
+            merged["cookies"],
+            json!([
+                cookie(".vk.ru", "remixsid", "new-sid"),
+                cookie(".login.vk.ru", "p", "new-p"),
+                cookie(".vk.ru", "remixnsid", "fresh"),
+            ])
+        );
+        assert!(merge_web_session(&active, &before, &before).is_none());
     }
 }

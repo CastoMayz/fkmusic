@@ -1,14 +1,55 @@
 use std::{
-    path::{Path, PathBuf},
-    time::Duration,
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, params, types::Type};
 use serde::{Deserialize, Serialize};
 
-use crate::{queue::PlaybackCollection, source::Track};
+use crate::model::{
+    AppSettings, DislikedTrack, Platform, PlaybackCollection, Track, WaveTaste,
+    canonical_track_key, normalize_artist,
+};
 
 pub const FAVORITES: i64 = 1;
+pub const DEFAULT_VOLUME: f32 = 0.65;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedVolume {
+    pub volume: f32,
+    pub last_audible: f32,
+}
+
+impl Default for SavedVolume {
+    fn default() -> Self {
+        Self {
+            volume: DEFAULT_VOLUME,
+            last_audible: DEFAULT_VOLUME,
+        }
+    }
+}
+
+impl SavedVolume {
+    pub fn new(volume: f32, last_audible: f32) -> Self {
+        let volume = if volume.is_finite() {
+            volume.clamp(0., 1.)
+        } else {
+            DEFAULT_VOLUME
+        };
+        let last_audible = if volume > 0. {
+            volume
+        } else if last_audible.is_finite() && last_audible > 0. {
+            last_audible.min(1.)
+        } else {
+            DEFAULT_VOLUME
+        };
+        Self {
+            volume,
+            last_audible,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -88,6 +129,37 @@ impl Library {
                 track TEXT NOT NULL,
                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
             );
+            CREATE TABLE IF NOT EXISTS audio_settings (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                volume REAL NOT NULL CHECK (volume >= 0.0 AND volume <= 1.0),
+                last_audible_volume REAL NOT NULL CHECK (last_audible_volume > 0.0 AND last_audible_volume <= 1.0)
+            );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wave_artist_weights (
+                artist_key TEXT PRIMARY KEY,
+                score REAL NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wave_track_signals (
+                canonical_key TEXT PRIMARY KEY,
+                track_json TEXT,
+                signal INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS suppressed_likes (
+                track_key TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS disliked_tracks (
+                track_key TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                artist_key TEXT NOT NULL,
+                canonical_key TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             COMMIT;")?;
         let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: u32 =
@@ -143,6 +215,59 @@ impl Library {
         Ok(())
     }
 
+    pub fn volume(&self) -> rusqlite::Result<Option<SavedVolume>> {
+        self.db
+            .query_row(
+                "SELECT volume, last_audible_volume FROM audio_settings WHERE singleton = 1",
+                [],
+                |row| {
+                    let volume: f64 = row.get(0)?;
+                    let last_audible: f64 = row.get(1)?;
+                    Ok(SavedVolume::new(volume as f32, last_audible as f32))
+                },
+            )
+            .optional()
+    }
+
+    pub fn save_volume(&self, state: SavedVolume) -> rusqlite::Result<()> {
+        let state = SavedVolume::new(state.volume, state.last_audible);
+        self.db.execute(
+            "INSERT INTO audio_settings (singleton, volume, last_audible_volume) VALUES (1, ?1, ?2)
+             ON CONFLICT(singleton) DO UPDATE SET
+               volume=excluded.volume,
+               last_audible_volume=excluded.last_audible_volume",
+            params![f64::from(state.volume), f64::from(state.last_audible)],
+        )?;
+        Ok(())
+    }
+
+    pub fn settings(&self) -> rusqlite::Result<Option<AppSettings>> {
+        self.db
+            .query_row(
+                "SELECT data FROM app_settings WHERE singleton = 1",
+                [],
+                |row| {
+                    let raw: String = row.get(0)?;
+                    let parsed: AppSettings = serde_json::from_str(&raw).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+                    })?;
+                    Ok(parsed.sanitized())
+                },
+            )
+            .optional()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> rusqlite::Result<()> {
+        let data = serde_json::to_string(&settings.clone().sanitized())
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.db.execute(
+            "INSERT INTO app_settings (singleton, data) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET data=excluded.data",
+            params![data],
+        )?;
+        Ok(())
+    }
+
     pub fn save(&self, track: &Track) -> rusqlite::Result<i64> {
         self.db.query_row(
             "INSERT INTO tracks (owner,vk_id,title,artist,seconds,subtitle,artwork)
@@ -184,29 +309,31 @@ impl Library {
         stmt.query_map([playlist], |row| {
             Ok(Entry {
                 id: row.get(0)?,
-                track: Track {
-                    owner: row.get(1)?,
-                    id: row.get(2)?,
-                    title: row.get(3)?,
-                    artist: row.get(4)?,
-                    seconds: row.get(5)?,
-                    subtitle: row.get(6)?,
-                    artwork: row.get(7)?,
-                    artwork_alternates: Vec::new(),
-                    album: None,
-                    vk_liked: None,
-                    release_id: None,
-                    artists: Vec::new(),
-                },
+                track: track_from_row(row, 1)?,
             })
         })?
         .collect()
     }
 
+    pub fn favorite_tracks(&self) -> rusqlite::Result<Vec<Track>> {
+        let mut stmt = self.db.prepare(
+            "SELECT t.owner,t.vk_id,t.title,t.artist,t.seconds,t.subtitle,t.artwork
+            FROM tracks t
+            JOIN playlist_tracks p ON p.track=t.id AND p.playlist=?1
+            ORDER BY p.position DESC",
+        )?;
+        stmt.query_map([FAVORITES], |row| track_from_row(row, 0))?
+            .collect()
+    }
+
     pub fn playlists(&self) -> rusqlite::Result<Vec<(i64, String)>> {
         self.db
-            .prepare("SELECT id,name FROM playlists ORDER BY id")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare(
+                "SELECT id,name FROM playlists
+                WHERE id != ?1 OR EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist=?1)
+                ORDER BY id",
+            )?
+            .query_map([FAVORITES], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
     }
 
@@ -230,30 +357,438 @@ impl Library {
             "DELETE FROM playlist_tracks WHERE playlist=?1 AND track=?2",
             params![playlist, id],
         )?;
+        if playlist == FAVORITES {
+            self.db.execute(
+                "DELETE FROM tracks
+                 WHERE id=?1
+                   AND NOT EXISTS (SELECT 1 FROM playlist_tracks WHERE track=?1)",
+                [id],
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn set_favorite(&self, track: &Track, liked: bool) -> rusqlite::Result<()> {
+        if liked {
+            let id = self.save(track)?;
+            self.add_to(FAVORITES, id)?;
+            Ok(())
+        } else {
+            self.remove_favorite_key(&track.owner, &track.id)
+        }
+    }
+
+    pub fn remove_favorite_key(&self, owner: &str, id: &str) -> rusqlite::Result<()> {
+        let row_id: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT id FROM tracks WHERE owner=?1 AND vk_id=?2",
+                params![owner, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(row_id) = row_id {
+            self.remove_from(FAVORITES, row_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn import_favorites(
+        &self,
+        tracks: &[Track],
+        suppressed: &HashSet<String>,
+    ) -> rusqlite::Result<usize> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        self.db.execute_batch("SAVEPOINT import_favorites;")?;
+        let outcome = (|| -> rusqlite::Result<usize> {
+            let mut imported = 0usize;
+            for track in tracks.iter().rev() {
+                if suppressed.contains(&track.vk_key()) {
+                    continue;
+                }
+                let already_favorite: bool = self.db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM playlist_tracks p
+                        JOIN tracks t ON t.id = p.track
+                        WHERE p.playlist=?1 AND t.owner=?2 AND t.vk_id=?3
+                    )",
+                    params![FAVORITES, track.owner, track.id],
+                    |row| row.get(0),
+                )?;
+                if already_favorite {
+                    self.enrich(track)?;
+                } else {
+                    let id = self.save(track)?;
+                    self.add_to(FAVORITES, id)?;
+                    imported += 1;
+                }
+            }
+            Ok(imported)
+        })();
+        match outcome {
+            Ok(imported) => {
+                self.db.execute_batch("RELEASE import_favorites;")?;
+                Ok(imported)
+            }
+            Err(error) => {
+                let _ = self
+                    .db
+                    .execute_batch("ROLLBACK TO import_favorites; RELEASE import_favorites;");
+                Err(error)
+            }
+        }
+    }
+
+    pub fn suppressed_likes(&self) -> rusqlite::Result<HashSet<String>> {
+        let mut stmt = self.db.prepare("SELECT track_key FROM suppressed_likes")?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+
+    pub fn set_suppressed_like(&self, key: &str, suppressed: bool) -> rusqlite::Result<()> {
+        if suppressed {
+            self.db.execute(
+                "INSERT OR IGNORE INTO suppressed_likes(track_key) VALUES (?1)",
+                [key],
+            )?;
+        } else {
+            self.db
+                .execute("DELETE FROM suppressed_likes WHERE track_key=?1", [key])?;
+        }
+        Ok(())
+    }
+
+    pub fn disliked_tracks(&self) -> rusqlite::Result<Vec<DislikedTrack>> {
+        let mut stmt = self.db.prepare(
+            "SELECT track_key, track_json
+             FROM disliked_tracks
+             ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            let (track_key, raw) = row?;
+            if let Ok(track) = serde_json::from_str::<Track>(&raw) {
+                tracks.push(DislikedTrack { track_key, track });
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub fn set_disliked(&self, track: &Track, disliked: bool) -> rusqlite::Result<()> {
+        self.set_disliked_at(track, disliked, unix_now_secs())
+    }
+
+    pub fn remove_disliked_key(&self, key: &str) -> rusqlite::Result<()> {
+        self.db
+            .execute("DELETE FROM disliked_tracks WHERE track_key=?1", [key])?;
+        Ok(())
+    }
+
+    pub fn clear_disliked_tracks(&self) -> rusqlite::Result<()> {
+        self.db.execute("DELETE FROM disliked_tracks", [])?;
+        Ok(())
+    }
+
+    fn set_disliked_at(&self, track: &Track, disliked: bool, now: i64) -> rusqlite::Result<()> {
+        let key = track.vk_key();
+        if !disliked {
+            return self.remove_disliked_key(&key);
+        }
+        let artist_key = normalize_artist(&track.artist);
+        let canonical_key = canonical_track_key(track);
+        let mut stored = track.clone();
+        stored.vk_liked = None;
+        let json = serde_json::to_string(&stored)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.db.execute(
+            "INSERT INTO disliked_tracks (
+                track_key, platform, artist_key, canonical_key, track_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_key) DO UPDATE SET
+               platform=excluded.platform,
+               artist_key=excluded.artist_key,
+               canonical_key=excluded.canonical_key,
+               track_json=excluded.track_json,
+               updated_at=excluded.updated_at",
+            params![
+                key,
+                platform_code(track.platform()),
+                artist_key,
+                canonical_key,
+                json,
+                now
+            ],
+        )?;
+        if !artist_key.is_empty() {
+            self.update_artist_weight(&artist_key, -2.5, now)?;
+        }
+        if !canonical_key.is_empty() {
+            self.db.execute(
+                "DELETE FROM wave_track_signals WHERE canonical_key=?1 AND signal > 0",
+                [&canonical_key],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_playlist(&self, playlist: i64, name: &str) -> rusqlite::Result<usize> {
+        if playlist == FAVORITES {
+            return Ok(0);
+        }
+        self.db.execute(
+            "UPDATE playlists SET name=?2 WHERE id=?1 AND id!=?3",
+            params![playlist, name, FAVORITES],
+        )
+    }
+
+    pub fn delete_playlist(&self, playlist: i64) -> rusqlite::Result<usize> {
+        if playlist == FAVORITES {
+            return Ok(0);
+        }
+        self.db.execute(
+            "DELETE FROM playlists WHERE id=?1 AND id!=?2",
+            params![playlist, FAVORITES],
+        )
+    }
+
+    pub fn record_wave_positive(
+        &self,
+        artist_key: &str,
+        canonical_key: &str,
+        track: &Track,
+        weight_delta: f32,
+    ) -> rusqlite::Result<()> {
+        self.record_wave_positive_at(
+            artist_key,
+            canonical_key,
+            track,
+            weight_delta,
+            unix_now_secs(),
+        )
+    }
+
+    pub fn record_wave_skip(&self, artist_key: &str, canonical_key: &str) -> rusqlite::Result<()> {
+        self.record_wave_skip_at(artist_key, canonical_key, unix_now_secs())
+    }
+
+    pub fn wave_taste(&self) -> rusqlite::Result<WaveTaste> {
+        self.wave_taste_at(unix_now_secs())
+    }
+
+    fn record_wave_positive_at(
+        &self,
+        artist_key: &str,
+        canonical_key: &str,
+        track: &Track,
+        weight_delta: f32,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        if !artist_key.trim().is_empty() && weight_delta.is_finite() {
+            self.update_artist_weight(artist_key.trim(), weight_delta, now)?;
+        }
+        if !canonical_key.trim().is_empty() {
+            let mut stored = track.clone();
+            stored.vk_liked = None;
+            let json = serde_json::to_string(&stored)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            self.db.execute(
+                "INSERT INTO wave_track_signals (canonical_key, track_json, signal, updated_at)
+                 VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT(canonical_key) DO UPDATE SET
+                   track_json=excluded.track_json,
+                   signal=1,
+                   updated_at=excluded.updated_at",
+                params![canonical_key, json, now],
+            )?;
+            self.db.execute(
+                "DELETE FROM wave_track_signals
+                 WHERE signal > 0
+                   AND canonical_key NOT IN (
+                       SELECT canonical_key FROM wave_track_signals
+                       WHERE signal > 0
+                       ORDER BY updated_at DESC, rowid DESC
+                       LIMIT 60
+                   )",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn record_wave_skip_at(
+        &self,
+        artist_key: &str,
+        canonical_key: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        if !artist_key.trim().is_empty() {
+            self.update_artist_weight(artist_key.trim(), -1.0, now)?;
+        }
+        if !canonical_key.trim().is_empty() {
+            self.db.execute(
+                "INSERT INTO wave_track_signals (canonical_key, track_json, signal, updated_at)
+                 VALUES (?1, NULL, -1, ?2)
+                 ON CONFLICT(canonical_key) DO UPDATE SET
+                   track_json=NULL,
+                   signal=-1,
+                   updated_at=excluded.updated_at",
+                params![canonical_key, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn update_artist_weight(&self, artist_key: &str, delta: f32, now: i64) -> rusqlite::Result<()> {
+        let existing: Option<(f64, i64)> = self
+            .db
+            .query_row(
+                "SELECT score, updated_at FROM wave_artist_weights WHERE artist_key = ?1",
+                [artist_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let base = existing
+            .map(|(score, updated_at)| decay_score(score as f32, updated_at, now))
+            .unwrap_or(0.);
+        let updated = (base + delta).clamp(-5.0, 5.0);
+        self.db.execute(
+            "INSERT INTO wave_artist_weights (artist_key, score, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(artist_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
+            params![artist_key, f64::from(updated), now],
+        )?;
+        Ok(())
+    }
+
+    fn wave_taste_at(&self, now: i64) -> rusqlite::Result<WaveTaste> {
+        let mut artist_scores = HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare("SELECT artist_key, score, updated_at FROM wave_artist_weights")?;
+            let rows = stmt.query_map([], |row| {
+                let key: String = row.get(0)?;
+                let score: f64 = row.get(1)?;
+                let updated_at: i64 = row.get(2)?;
+                Ok((key, decay_score(score as f32, updated_at, now)))
+            })?;
+            for row in rows {
+                let (key, score) = row?;
+                if score.abs() > 0.01 {
+                    artist_scores.insert(key, score);
+                }
+            }
+        }
+
+        let cooldown_cutoff = now.saturating_sub(86_400);
+        let mut cooldown_keys = HashSet::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare("SELECT canonical_key FROM wave_track_signals WHERE signal < 0 AND updated_at >= ?1")?;
+            let rows = stmt.query_map([cooldown_cutoff], |row| row.get::<_, String>(0))?;
+            for key in rows {
+                cooldown_keys.insert(key?);
+            }
+        }
+
+        let mut disliked_keys = HashSet::new();
+        let mut disliked_artist_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare("SELECT track_key, artist_key, canonical_key FROM disliked_tracks")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (track_key, artist_key, canonical_key) = row?;
+                disliked_keys.insert(track_key);
+                if !canonical_key.is_empty() {
+                    disliked_keys.insert(canonical_key);
+                }
+                if !artist_key.is_empty() {
+                    *disliked_artist_counts.entry(artist_key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut seeds = Vec::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT track_json FROM wave_track_signals
+                 WHERE signal > 0 AND track_json IS NOT NULL
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT 40",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for raw in rows {
+                if let Ok(track) = serde_json::from_str::<Track>(&raw?) {
+                    let canonical = canonical_track_key(&track);
+                    let blocked = track.is_snippet()
+                        || disliked_keys.contains(&track.vk_key())
+                        || (!canonical.is_empty() && disliked_keys.contains(&canonical));
+                    if !blocked {
+                        seeds.push(track);
+                    }
+                }
+            }
+        }
+
+        Ok(WaveTaste {
+            artist_scores,
+            cooldown_keys,
+            disliked_keys,
+            disliked_artist_counts,
+            seeds,
+        })
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn default_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|home| {
-            home.join("Library/Application Support")
-                .join(crate::desktop::APP_ID)
-        })
-        .ok_or_else(|| "Не задан каталог данных пользователя".into())
+fn platform_code(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Vk => "vk",
+        Platform::YouTube => "youtube",
+        Platform::SoundCloud => "soundcloud",
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn default_dir() -> Result<PathBuf, String> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .map(|root| root.join("fkmusic"))
-        .ok_or_else(|| "Не задан каталог данных пользователя".into())
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn decay_score(score: f32, updated_at: i64, now: i64) -> f32 {
+    const HALF_LIFE_SECS: f32 = 14.0 * 86_400.0;
+    let elapsed = now.saturating_sub(updated_at).max(0) as f32;
+    score * 0.5_f32.powf(elapsed / HALF_LIFE_SECS)
+}
+
+fn track_from_row(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Track> {
+    Ok(Track {
+        owner: row.get(start)?,
+        id: row.get(start + 1)?,
+        title: row.get(start + 2)?,
+        artist: row.get(start + 3)?,
+        seconds: row.get(start + 4)?,
+        subtitle: row.get(start + 5)?,
+        artwork: row.get(start + 6)?,
+        artwork_alternates: Vec::new(),
+        album: None,
+        vk_liked: None,
+        release_id: None,
+        artists: Vec::new(),
+        playlist_item_id: None,
+    })
 }
 
 #[cfg(test)]
@@ -263,9 +798,9 @@ mod tests {
     #[test]
     fn playback_is_saved_separately_from_the_library() {
         let library = Library::demo().unwrap();
-        let mut track = crate::source::demo_tracks().remove(0);
+        let mut track = crate::model::demo_tracks().remove(0);
         track.vk_liked = Some(true);
-        track.album = Some(Box::new(crate::source::demo_playlist(
+        track.album = Some(Box::new(crate::model::demo_playlist(
             "album",
             "Альбом",
             true,
@@ -325,5 +860,318 @@ mod tests {
         let current = library.tracks(Some(FAVORITES)).unwrap().remove(0).track;
         assert_eq!(current.artwork, updated.artwork);
         assert_eq!(current.subtitle, updated.subtitle);
+        assert_eq!(library.volume().unwrap(), None);
+        library.save_volume(SavedVolume::new(0.4, 0.4)).unwrap();
+        assert_eq!(library.volume().unwrap(), Some(SavedVolume::new(0.4, 0.4)));
+    }
+
+    #[test]
+    fn volume_is_persisted_and_sanitized() {
+        let library = Library::demo().unwrap();
+        assert_eq!(library.volume().unwrap(), None);
+
+        library.save_volume(SavedVolume::new(0.35, 0.35)).unwrap();
+        assert_eq!(
+            library.volume().unwrap(),
+            Some(SavedVolume {
+                volume: 0.35,
+                last_audible: 0.35,
+            })
+        );
+
+        library.save_volume(SavedVolume::new(0., 0.35)).unwrap();
+        assert_eq!(
+            library.volume().unwrap(),
+            Some(SavedVolume {
+                volume: 0.,
+                last_audible: 0.35,
+            })
+        );
+
+        assert_eq!(SavedVolume::new(f32::NAN, 0.), SavedVolume::default());
+        assert_eq!(
+            SavedVolume::new(1.5, 0.2),
+            SavedVolume {
+                volume: 1.,
+                last_audible: 1.,
+            }
+        );
+        assert_eq!(
+            SavedVolume::new(-0.2, 0.42),
+            SavedVolume {
+                volume: 0.,
+                last_audible: 0.42,
+            }
+        );
+        assert_eq!(
+            SavedVolume::new(0., 0.),
+            SavedVolume {
+                volume: 0.,
+                last_audible: DEFAULT_VOLUME,
+            }
+        );
+    }
+
+    #[test]
+    fn custom_playlists_can_be_renamed_and_deleted_without_touching_favorites() {
+        let library = Library::demo().unwrap();
+        let track = crate::model::demo_tracks().remove(0);
+        let track_id = library.save(&track).unwrap();
+        let playlist_id = library.create_playlist("Черновик").unwrap();
+        library.add_to(playlist_id, track_id).unwrap();
+
+        assert_eq!(library.rename_playlist(FAVORITES, "Другое").unwrap(), 0);
+        assert_eq!(library.delete_playlist(FAVORITES).unwrap(), 0);
+
+        assert_eq!(library.rename_playlist(playlist_id, "Вечерний").unwrap(), 1);
+        assert!(
+            library
+                .playlists()
+                .unwrap()
+                .iter()
+                .any(|(id, name)| *id == playlist_id && name == "Вечерний")
+        );
+
+        assert_eq!(library.delete_playlist(playlist_id).unwrap(), 1);
+        assert!(
+            !library
+                .playlists()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == playlist_id)
+        );
+        assert_eq!(library.tracks(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn app_settings_persist_and_sanitize_invalid_values() {
+        use crate::model::{
+            AccentColor, AppIconChoice, BrowseSource, CloseBehavior, ThemeBase, WaveSource,
+        };
+
+        let library = Library::demo().unwrap();
+        assert_eq!(library.settings().unwrap(), None);
+
+        let custom = AppSettings {
+            audio_device: Some("   ".into()),
+            restore_last_track: false,
+            seek_step_secs: 99,
+            default_source: BrowseSource::YouTube,
+            preload_adjacent_tracks: false,
+            fk_wave_platforms: vec![Platform::Vk],
+            last_wave_source: Some(WaveSource::SoundCloud),
+            last_library_source: Some(BrowseSource::Vk),
+            last_playlists_source: Some(BrowseSource::Fk),
+            last_search_source: Some(BrowseSource::YouTube),
+            theme_base: ThemeBase::Oled,
+            accent: AccentColor::Emerald,
+            icon: AppIconChoice::Monochrome,
+            ambient_backdrop: false,
+            animations: false,
+            close_behavior: CloseBehavior::Quit,
+        };
+        library.save_settings(&custom).unwrap();
+
+        let restored = library.settings().unwrap().unwrap();
+        assert_eq!(restored.audio_device, None);
+        assert!(!restored.restore_last_track);
+        assert_eq!(restored.seek_step_secs, 5);
+        assert_eq!(restored.default_source, BrowseSource::YouTube);
+        assert!(!restored.preload_adjacent_tracks);
+        assert_eq!(restored.fk_wave_platforms, Platform::ALL);
+        assert_eq!(restored.last_wave_source, Some(WaveSource::SoundCloud));
+
+        let custom_two = AppSettings {
+            fk_wave_platforms: vec![Platform::YouTube, Platform::SoundCloud],
+            ..restored
+        };
+        library.save_settings(&custom_two).unwrap();
+        assert_eq!(
+            library.settings().unwrap().unwrap().fk_wave_platforms,
+            vec![Platform::YouTube, Platform::SoundCloud]
+        );
+        assert_eq!(restored.last_library_source, Some(BrowseSource::Vk));
+        assert_eq!(restored.last_playlists_source, Some(BrowseSource::Fk));
+        assert_eq!(restored.last_search_source, Some(BrowseSource::YouTube));
+        assert_eq!(restored.theme_base, ThemeBase::Oled);
+        assert_eq!(restored.accent, AccentColor::Emerald);
+        assert_eq!(restored.icon, AppIconChoice::Monochrome);
+        assert!(!restored.ambient_backdrop);
+        assert!(!restored.animations);
+        assert_eq!(restored.close_behavior, CloseBehavior::Quit);
+    }
+
+    #[test]
+    fn wave_signals_clamp_weights_decay_and_enforce_limits() {
+        use crate::model::{canonical_track_key, normalize_artist};
+
+        let library = Library::demo().unwrap();
+        let base_time = 1_700_000_000i64;
+        let mut tracks = crate::model::demo_tracks();
+        let first = tracks.remove(0);
+        let artist_key = normalize_artist(&first.artist);
+        let key = canonical_track_key(&first);
+
+        for idx in 0..8 {
+            library
+                .record_wave_positive_at(&artist_key, &key, &first, 1.5, base_time + idx)
+                .unwrap();
+        }
+        let taste = library.wave_taste_at(base_time + 8).unwrap();
+        assert!((taste.artist_scores[&artist_key] - 5.0).abs() < 0.01);
+        assert_eq!(taste.seeds.len(), 1);
+        assert!(taste.cooldown_keys.is_empty());
+
+        // 14 days later weight decays to roughly half.
+        let decayed = library
+            .wave_taste_at(base_time + 8 + 14 * 86_400)
+            .unwrap();
+        assert!((decayed.artist_scores[&artist_key] - 2.5).abs() < 0.05);
+
+        // Quick skip adds cooldown for 24h and reduces weight.
+        let skipped = tracks.remove(0);
+        let skip_key = canonical_track_key(&skipped);
+        library
+            .record_wave_skip_at("other artist", &skip_key, base_time + 100)
+            .unwrap();
+        let active_cooldown = library.wave_taste_at(base_time + 3600).unwrap();
+        assert!(active_cooldown.cooldown_keys.contains(&skip_key));
+        assert!(active_cooldown.artist_scores["other artist"] < 0.);
+
+        let expired_cooldown = library.wave_taste_at(base_time + 100 + 90_000).unwrap();
+        assert!(!expired_cooldown.cooldown_keys.contains(&skip_key));
+
+        // Seed pool is capped at 60 in DB and 40 returned by wave_taste.
+        for idx in 0..70 {
+            let mut tr = first.clone();
+            tr.id = format!("seed-{idx}");
+            tr.title = format!("Track {idx}");
+            library
+                .record_wave_positive_at(
+                    &format!("artist-{idx}"),
+                    &canonical_track_key(&tr),
+                    &tr,
+                    1.0,
+                    base_time + 200 + idx as i64,
+                )
+                .unwrap();
+        }
+        let capped = library.wave_taste_at(base_time + 500).unwrap();
+        assert_eq!(capped.seeds.len(), 40);
+        assert_eq!(capped.seeds[0].id, "seed-69");
+    }
+
+    #[test]
+    fn local_favorites_import_order_suppressions_and_orphan_cleanup() {
+        let library = Library::demo().unwrap();
+        let mut tracks = crate::model::demo_tracks();
+        let mut t_first = tracks.remove(0);
+        t_first.owner = crate::model::SOUNDCLOUD_OWNER.into();
+        t_first.id = "sc-1".into();
+        let mut t_second = tracks.remove(0);
+        t_second.owner = crate::model::SOUNDCLOUD_OWNER.into();
+        t_second.id = "sc-2".into();
+        let mut t_custom = tracks.remove(0);
+        t_custom.owner = crate::model::YOUTUBE_OWNER.into();
+        t_custom.id = "yt-1".into();
+
+        // Removing from FAVORITES prunes orphans, but retains tracks in other playlists.
+        library.set_favorite(&t_first, true).unwrap();
+        library.set_favorite(&t_custom, true).unwrap();
+        let playlist_id = library.create_playlist("Мой список").unwrap();
+        let custom_row = library.save(&t_custom).unwrap();
+        library.add_to(playlist_id, custom_row).unwrap();
+
+        library.set_favorite(&t_first, false).unwrap();
+        library.set_favorite(&t_custom, false).unwrap();
+        assert_eq!(library.favorite_tracks().unwrap().len(), 0);
+        assert_eq!(library.tracks(Some(playlist_id)).unwrap().len(), 1);
+        assert_eq!(library.tracks(None).unwrap().len(), 1);
+
+        // Suppressed tracks are skipped during import, while remaining tracks import newest-first.
+        library
+            .set_suppressed_like(&t_first.vk_key(), true)
+            .unwrap();
+        let suppressed = library.suppressed_likes().unwrap();
+        assert!(suppressed.contains(&t_first.vk_key()));
+
+        let imported = library
+            .import_favorites(&[t_second.clone(), t_first.clone(), t_custom.clone()], &suppressed)
+            .unwrap();
+        assert_eq!(imported, 2);
+        let favs = library.favorite_tracks().unwrap();
+        assert_eq!(favs.len(), 2);
+        // Tracks array is [newest, older], so favs keeps that newest-first order.
+        assert_eq!(favs[0].id, "sc-2");
+        assert_eq!(favs[1].id, "yt-1");
+
+        // Clearing suppression allows re-import.
+        library
+            .set_suppressed_like(&t_first.vk_key(), false)
+            .unwrap();
+        let suppressed = library.suppressed_likes().unwrap();
+        let reimported = library
+            .import_favorites(&[t_first.clone()], &suppressed)
+            .unwrap();
+        assert_eq!(reimported, 1);
+        assert_eq!(library.favorite_tracks().unwrap()[0].id, "sc-1");
+    }
+
+    #[test]
+    fn disliked_tracks_persist_affect_wave_taste_and_can_be_cleared() {
+        let library = Library::demo().unwrap();
+        let now = 1_700_000_000i64;
+        let mut tracks = crate::model::demo_tracks();
+        let mut sc_first = tracks.remove(0);
+        sc_first.owner = crate::model::SOUNDCLOUD_OWNER.into();
+        sc_first.id = "sc-bad-1".into();
+        sc_first.artist = "Noise Maker".into();
+        sc_first.title = "Track One".into();
+
+        let mut sc_second = tracks.remove(0);
+        sc_second.owner = crate::model::SOUNDCLOUD_OWNER.into();
+        sc_second.id = "sc-bad-2".into();
+        sc_second.artist = "Noise Maker".into();
+        sc_second.title = "Track Two".into();
+
+        let artist_key = normalize_artist(&sc_first.artist);
+        library
+            .record_wave_positive_at(
+                &artist_key,
+                &canonical_track_key(&sc_first),
+                &sc_first,
+                1.0,
+                now - 10,
+            )
+            .unwrap();
+
+        library.set_disliked_at(&sc_first, true, now).unwrap();
+        library.set_disliked_at(&sc_second, true, now + 1).unwrap();
+
+        let list = library.disliked_tracks().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].track.id, "sc-bad-2");
+        assert_eq!(list[1].track.id, "sc-bad-1");
+
+        let taste = library.wave_taste_at(now + 2).unwrap();
+        assert!(taste.disliked_keys.contains(&sc_first.vk_key()));
+        assert!(taste.disliked_keys.contains(&canonical_track_key(&sc_first)));
+        assert_eq!(taste.disliked_artist_counts.get(&artist_key), Some(&2));
+        assert!(taste.artist_scores[&artist_key] < 0.0);
+        assert!(taste.seeds.is_empty());
+
+        library.remove_disliked_key(&sc_first.vk_key()).unwrap();
+        let taste_after_one = library.wave_taste_at(now + 3).unwrap();
+        assert!(!taste_after_one.disliked_keys.contains(&sc_first.vk_key()));
+        assert_eq!(
+            taste_after_one.disliked_artist_counts.get(&artist_key),
+            Some(&1)
+        );
+
+        library.clear_disliked_tracks().unwrap();
+        assert!(library.disliked_tracks().unwrap().is_empty());
+        let cleared_taste = library.wave_taste_at(now + 4).unwrap();
+        assert!(cleared_taste.disliked_keys.is_empty());
+        assert!(cleared_taste.disliked_artist_counts.is_empty());
     }
 }

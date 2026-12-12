@@ -4,8 +4,7 @@ use iced::{Task, futures::SinkExt};
 use ksni::{MenuItem, TrayMethods, menu::StandardItem};
 use tokio::sync::{mpsc, watch};
 
-use crate::{Message, brand, desktop};
-
+use crate::desktop;
 use super::{Event, Playback};
 
 struct Tray {
@@ -38,7 +37,7 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![brand::tray_icon()]
+        vec![desktop::tray_icon(self.playback.icon)]
     }
 
     fn activate(&mut self, _: i32, _: i32) {
@@ -82,7 +81,7 @@ impl ksni::Tray for Tray {
     }
 }
 
-pub fn start(mut playback: watch::Receiver<Playback>) -> Task<Message> {
+pub fn start(mut playback: watch::Receiver<Playback>) -> Task<Event> {
     Task::run(
         iced::stream::channel(
             16,
@@ -126,6 +125,6 @@ pub fn start(mut playback: watch::Receiver<Playback>) -> Task<Message> {
                 let _ = output.send(Event::Availability(false)).await;
             },
         ),
-        Message::Tray,
+        std::convert::identity,
     )
 }

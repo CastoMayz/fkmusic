@@ -1,30 +1,4 @@
-use serde::{Deserialize, Serialize};
-
-use crate::source::{Track, VkPlaylist};
-
-#[derive(Clone, Deserialize, Serialize)]
-pub enum PlaybackCollection {
-    Online(Box<VkPlaylist>),
-    Local(i64),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Repeat {
-    #[default]
-    Off,
-    All,
-    One,
-}
-
-impl Repeat {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::All,
-            Self::All => Self::One,
-            Self::One => Self::Off,
-        }
-    }
-}
+use crate::model::{PlaybackCollection, Repeat, Track};
 
 struct Item {
     position: usize,
@@ -40,8 +14,8 @@ pub struct Queue {
     history: Vec<Item>,
     current: Option<Item>,
     next_position: usize,
-    pub repeat: Repeat,
-    pub shuffle: bool,
+    repeat: Repeat,
+    shuffle: bool,
 }
 
 impl Queue {
@@ -53,8 +27,41 @@ impl Queue {
         self.upcoming.len()
     }
 
+    pub fn repeat(&self) -> Repeat {
+        self.repeat
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        self.repeat = self.repeat.cycle();
+    }
+
+    pub fn is_repeat_one(&self) -> bool {
+        self.repeat == Repeat::One
+    }
+
+    pub fn set_repeat(&mut self, repeat: Repeat) {
+        self.repeat = repeat;
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        if self.shuffle != shuffle {
+            self.toggle_shuffle();
+        }
+    }
+
     pub fn next_track(&self) -> Option<&Track> {
         self.tracks().next()
+    }
+
+    pub fn previous_track(&self) -> Option<&Track> {
+        self.history
+            .last()
+            .or_else(|| self.earlier.last())
+            .map(|item| &item.track)
     }
 
     pub fn current_collection(&self, track: &Track) -> Option<&PlaybackCollection> {
@@ -186,6 +193,10 @@ impl Queue {
         }
     }
 
+    pub fn retain_upcoming(&mut self, keep: impl Fn(&Track) -> bool) {
+        self.upcoming.retain(|item| keep(&item.track));
+    }
+
     fn item(&mut self, track: Track, manual: bool, collection: Option<PlaybackCollection>) -> Item {
         let position = self.next_position;
         self.next_position += 1;
@@ -211,7 +222,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::demo_tracks;
+    use crate::model::demo_tracks;
 
     #[test]
     fn selection_moves_forward_then_repeat_wraps_to_the_first_track() {
@@ -225,7 +236,7 @@ mod tests {
         );
         assert!(queue.advance(true).unwrap().same(&tracks[2]));
         assert!(queue.advance(true).is_none());
-        queue.repeat = Repeat::All;
+        queue.set_repeat(Repeat::All);
         for expected in &tracks {
             assert!(queue.advance(true).unwrap().same(expected));
         }
@@ -255,7 +266,7 @@ mod tests {
         assert!(queue.advance(false).unwrap().same(&tracks[2]));
         assert!(queue.advance(false).unwrap().same(&tracks[1]));
         assert!(queue.advance(false).is_none());
-        queue.repeat = Repeat::All;
+        queue.set_repeat(Repeat::All);
         assert!(queue.advance(true).unwrap().same(&tracks[2]));
         assert!(queue.advance(true).unwrap().same(&tracks[1]));
     }
@@ -280,5 +291,19 @@ mod tests {
         ));
         assert!(queue.advance(false).unwrap().same(&tracks[2]));
         assert!(queue.advance(false).unwrap().same(&tracks[1]));
+    }
+
+    #[test]
+    fn previous_track_reads_earlier_and_history_without_mutating_queue() {
+        let tracks = demo_tracks();
+        let mut queue = Queue::default();
+        assert!(queue.previous_track().is_none());
+
+        queue.start(tracks.clone(), 1, None);
+        assert!(queue.previous_track().unwrap().same(&tracks[0]));
+        assert!(queue.next_track().unwrap().same(&tracks[2]));
+
+        assert!(queue.advance(false).unwrap().same(&tracks[2]));
+        assert!(queue.previous_track().unwrap().same(&tracks[1]));
     }
 }

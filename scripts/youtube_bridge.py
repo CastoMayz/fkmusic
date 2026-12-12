@@ -6,8 +6,8 @@ import time
 from urllib.parse import urlparse
 
 PAGE_SIZE = 100
-STREAM_RETRY_WINDOW = 6
-STREAM_RETRY_INTERVAL = 1
+STREAM_RETRY_WINDOW = 3
+STREAM_RETRY_INTERVAL = 0.5
 OWNER = "youtube"
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{2,100}")
@@ -20,15 +20,35 @@ class BridgeError(Exception):
 LOGIN_REQUIRED = "YouTube Music больше не принимает сохранённый вход. Войди через Google ещё раз."
 
 
+def is_snippet_text(value):
+    if not isinstance(value, str) or not value:
+        return False
+    normalized = value.lower().replace("ё", "е")
+    return any(word in ("snippet", "сниппет", "снипет") for word in re.findall(r"[^\W\d_]+", normalized))
+
+
 def artwork(items):
     return next((item["url"] for item in reversed(items or []) if item.get("url")), None)
+
+
+def parse_duration(raw):
+    if type(raw) is int and raw > 0:
+        return raw
+    if isinstance(raw, str):
+        parts = raw.strip().split(":")
+        if 2 <= len(parts) <= 3 and all(part.isascii() and part.isdigit() for part in parts):
+            total = 0
+            for part in parts:
+                total = total * 60 + int(part)
+            return total
+    return 0
 
 
 def track(item):
     video_id = item.get("videoId") or ""
     if not VIDEO_ID.fullmatch(video_id) or not item.get("title") or item.get("isAvailable") is False:
         return None
-    duration = item.get("duration_seconds")
+    duration = parse_duration(item.get("duration_seconds") or item.get("length"))
     album = item.get("album")
     release = None
     if isinstance(album, dict):
@@ -39,16 +59,21 @@ def track(item):
                 "id": album_id,
                 "title": album["name"],
                 "kind": "album",
-                "artwork": artwork(item.get("thumbnails")),
+                "artwork": artwork(item.get("thumbnails") or item.get("thumbnail")),
             }
+    raw_artists = [artist for artist in item.get("artists") or [] if isinstance(artist, dict) and artist.get("name")]
+    identified = [artist for artist in raw_artists if artist.get("id")]
+    artists = identified or raw_artists
+    item_id = item.get("setVideoId")
     return {
         "owner": OWNER,
         "id": video_id,
         "title": item["title"],
-        "artist": ", ".join(artist["name"] for artist in item.get("artists") or [] if artist.get("name")),
-        "seconds": duration if type(duration) is int and duration > 0 else 0,
-        "artwork": artwork(item.get("thumbnails")),
+        "artist": ", ".join(artist["name"] for artist in artists),
+        "seconds": duration,
+        "artwork": artwork(item.get("thumbnails") or item.get("thumbnail")),
         "album": release,
+        "playlist_item_id": item_id if isinstance(item_id, str) and item_id else None,
     }
 
 
@@ -68,13 +93,13 @@ def playlist(item, personal=False):
     }
 
 
-def create_client(auth=None):
+def create_client(auth=None, language="en"):
     from ytmusicapi import YTMusic
     from ytmusicapi.exceptions import YTMusicServerError
     from ytmusicapi.helpers import get_authorization, initialize_headers, sapisid_from_cookie
 
     if not auth:
-        return YTMusic()
+        return YTMusic(language=language)
 
     class BrowserClient(YTMusic):
         def _send_request(self, endpoint, body, additionalParams=""):
@@ -91,7 +116,19 @@ def create_client(auth=None):
                 raise BridgeError("YouTube Music временно не подтвердил доступ к этому разделу. Повтори запрос.")
             except YTMusicServerError as error:
                 if str(error).startswith("Server returned HTTP 401:"):
-                    raise BridgeError(LOGIN_REQUIRED) from None
+                    if endpoint == "account/account_menu":
+                        raise BridgeError(LOGIN_REQUIRED) from None
+                    try:
+                        check = super()._send_request("account/account_menu", {})
+                    except YTMusicServerError as check_error:
+                        if str(check_error).startswith("Server returned HTTP 401:"):
+                            raise BridgeError(LOGIN_REQUIRED) from None
+                        raise
+                    if browser_login(check) is False:
+                        raise BridgeError(LOGIN_REQUIRED) from None
+                    raise BridgeError(
+                        "YouTube Music временно не подтвердил доступ к этому разделу. Повтори запрос."
+                    ) from None
                 raise
 
     auth = auth.copy()
@@ -102,7 +139,7 @@ def create_client(auth=None):
         except KeyError:
             raise BridgeError(LOGIN_REQUIRED) from None
         auth["authorization"] = get_authorization(sid + " https://music.youtube.com")
-    client = BrowserClient(dict(initialize_headers()) | auth, user=user)
+    client = BrowserClient(dict(initialize_headers()) | auth, user=user, language=language)
     if visitor := auth.get("x-goog-visitor-id"):
         client.context["context"]["client"]["visitorData"] = visitor
     return client
@@ -167,12 +204,19 @@ def account(api):
     raise BridgeError("Не удалось проверить вход в YouTube Music. Повтори проверку.")
 
 
-def song_like(api, video_id, toggle):
+def song_like(api, video_id, toggle, liked=None):
     from ytmusicapi.mixins._utils import validate_write_response
     from ytmusicapi.models.content.enums import LikeStatus
 
     if not VIDEO_ID.fullmatch(video_id):
         raise BridgeError("Некорректный ID трека YouTube Music.")
+    if liked is not None:
+        new_rating = LikeStatus.LIKE if liked else LikeStatus.INDIFFERENT
+        response = api.rate_song(video_id, new_rating)
+        if not isinstance(response, dict) or "error" in response:
+            raise BridgeError("YouTube Music не подтвердил изменение лайка.")
+        validate_write_response(response)
+        return bool(liked)
     tracks = api.get_watch_playlist(videoId=video_id, limit=1).get("tracks") or []
     rating = next((item.get("likeStatus") for item in tracks if item.get("videoId") == video_id), None)
     if rating in ("LIKE", "DISLIKE", "INDIFFERENT"):
@@ -189,6 +233,20 @@ def song_like(api, video_id, toggle):
         raise BridgeError("YouTube Music не подтвердил изменение лайка.")
     validate_write_response(response)
     return new_rating == LikeStatus.LIKE
+
+
+def song_dislike(api, video_id, disliked):
+    from ytmusicapi.mixins._utils import validate_write_response
+    from ytmusicapi.models.content.enums import LikeStatus
+
+    if not VIDEO_ID.fullmatch(video_id):
+        raise BridgeError("Некорректный ID трека YouTube Music.")
+    new_rating = LikeStatus.DISLIKE if disliked else LikeStatus.INDIFFERENT
+    response = api.rate_song(video_id, new_rating)
+    if not isinstance(response, dict) or "error" in response:
+        raise BridgeError("YouTube Music не подтвердил изменение дизлайка.")
+    validate_write_response(response)
+    return bool(disliked)
 
 
 def liked_ids(api):
@@ -302,7 +360,7 @@ def stream_forbidden(downloader, stream_format):
 
     headers = dict(stream_format.get("http_headers") or {})
     headers["Range"] = "bytes=0-2047"
-    request = Request(stream_format["url"], headers=headers, extensions={"timeout": 3})
+    request = Request(stream_format["url"], headers=headers, extensions={"timeout": 2})
     try:
         downloader.urlopen(request).close()
     except HTTPError as error:
@@ -326,7 +384,7 @@ def stream(video_id):
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "socket_timeout": 8,
+        "socket_timeout": 5,
         "extractor_retries": 1,
         "js_runtimes": {"deno": {}, "node": {}},
         "format": "bestaudio[protocol=https]",
@@ -360,6 +418,156 @@ def stream(video_id):
         return list(dict.fromkeys(item["url"] for item in [best, alternate, backup, *formats]))[:3]
 
 
+def write_succeeded(changed):
+    return changed == "STATUS_SUCCEEDED" or (
+        isinstance(changed, dict) and changed.get("status") == "STATUS_SUCCEEDED"
+    )
+
+
+def wave_settings(api):
+    raw = api.get_mood_categories() or {}
+    categories = []
+    for section_title, items in raw.items():
+        if not isinstance(section_title, str) or not isinstance(items, list):
+            continue
+        title = section_title.strip()
+        if not title:
+            continue
+        options = []
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            params = (item.get("params") or "").strip()
+            opt_title = (item.get("title") or "").strip()
+            if params and opt_title and params not in seen:
+                seen.add(params)
+                options.append({"id": params, "title": opt_title, "selected": False})
+        if options:
+            categories.append({
+                "id": title,
+                "title": title,
+                "multi": False,
+                "options": options,
+            })
+    return {"mix_id": None, "categories": categories}
+
+
+def wave(api, mood_params=None, seed=None, exclude=None, authenticated=False):
+    import random
+
+    excluded = {vid for vid in (exclude or []) if isinstance(vid, str) and VIDEO_ID.fullmatch(vid)}
+
+    def collect(raw_items):
+        rows = []
+        seen = set()
+        for item in raw_items or []:
+            if not isinstance(item, dict):
+                continue
+            row = track(item)
+            if (
+                row
+                and row["id"] not in seen
+                and not is_snippet_text(row.get("title"))
+                and not is_snippet_text(row.get("subtitle"))
+            ):
+                seen.add(row["id"])
+                rows.append(row)
+        return rows
+
+    if isinstance(seed, str) and VIDEO_ID.fullmatch(seed):
+        data = api.get_watch_playlist(videoId=seed, radio=True, limit=30)
+        tracks = collect(data.get("tracks"))
+        if tracks:
+            return tracks
+
+    if isinstance(mood_params, str) and mood_params.strip():
+        playlists = api.get_mood_playlists(mood_params.strip()) or []
+        playlist_ids = [
+            item.get("playlistId")
+            for item in playlists
+            if isinstance(item, dict)
+            and isinstance(item.get("playlistId"), str)
+            and PLAYLIST_ID.fullmatch(item["playlistId"])
+        ]
+        random.shuffle(playlist_ids)
+        for pl_id in playlist_ids[:4]:
+            try:
+                data = api.get_watch_playlist(playlistId=pl_id, radio=True, limit=30)
+                tracks = collect(data.get("tracks"))
+            except Exception:
+                tracks = []
+            if not tracks:
+                try:
+                    data = api.get_playlist(pl_id, limit=30)
+                    tracks = collect(data.get("tracks"))
+                except Exception:
+                    tracks = []
+            unseen = [row for row in tracks if row["id"] not in excluded]
+            if unseen:
+                return unseen
+            if tracks:
+                return tracks
+        raise BridgeError("YouTube Music не вернул треки для выбранного настроения.")
+
+    if authenticated:
+        try:
+            liked = (api.get_liked_songs(limit=40) or {}).get("tracks") or []
+            video_ids = [
+                item.get("videoId")
+                for item in liked
+                if isinstance(item, dict)
+                and isinstance(item.get("videoId"), str)
+                and VIDEO_ID.fullmatch(item["videoId"])
+            ]
+            candidates = [vid for vid in video_ids if vid not in excluded] or video_ids
+            if candidates:
+                chosen = random.choice(candidates[:20])
+                data = api.get_watch_playlist(videoId=chosen, radio=True, limit=30)
+                tracks = collect(data.get("tracks"))
+                if tracks:
+                    return tracks
+        except BridgeError:
+            raise
+        except Exception:
+            pass
+
+    home = api.get_home(limit=2) or []
+    seed_videos = []
+    seed_playlists = []
+    for section in home:
+        if not isinstance(section, dict):
+            continue
+        for item in section.get("contents") or []:
+            if not isinstance(item, dict):
+                continue
+            vid = item.get("videoId")
+            if isinstance(vid, str) and VIDEO_ID.fullmatch(vid):
+                seed_videos.append(vid)
+            pid = item.get("playlistId")
+            if isinstance(pid, str) and PLAYLIST_ID.fullmatch(pid):
+                seed_playlists.append(pid)
+    random.shuffle(seed_videos)
+    random.shuffle(seed_playlists)
+    for vid in seed_videos[:3]:
+        try:
+            data = api.get_watch_playlist(videoId=vid, radio=True, limit=30)
+            tracks = collect(data.get("tracks"))
+            if tracks:
+                return tracks
+        except Exception:
+            continue
+    for pid in seed_playlists[:3]:
+        try:
+            data = api.get_watch_playlist(playlistId=pid, radio=True, limit=30)
+            tracks = collect(data.get("tracks"))
+            if tracks:
+                return tracks
+        except Exception:
+            continue
+    raise BridgeError("YouTube Music не вернул треки для волны.")
+
+
 def dispatch(request):
     action = request["action"]
     if action == "connect":
@@ -370,6 +578,16 @@ def dispatch(request):
     if action == "resolve_direct":
         return direct_stream(request["id"], request.get("visitor"))
     headers = request.get("headers")
+    if action == "wave_settings":
+        return wave_settings(create_client(headers, language="ru"))
+    if action == "wave":
+        return wave(
+            create_client(headers, language="ru"),
+            mood_params=request.get("mood_params"),
+            seed=request.get("seed"),
+            exclude=request.get("exclude"),
+            authenticated=bool(headers),
+        )
     api = create_client(headers)
     if action == "lyrics":
         return lyrics(api, request["id"])
@@ -390,7 +608,9 @@ def dispatch(request):
         items = api.get_library_songs(limit=offset + PAGE_SIZE + 1)
         return track_page(items, offset)
     if action == "song_like":
-        return song_like(api, request["id"], request["toggle"])
+        return song_like(api, request["id"], request.get("toggle", False), request.get("liked"))
+    if action == "song_dislike":
+        return song_dislike(api, request["id"], bool(request.get("disliked", True)))
     if action == "liked_ids":
         return liked_ids(api)
     if action == "create_playlist":
@@ -407,8 +627,49 @@ def dispatch(request):
                 or not VIDEO_ID.fullmatch(video_id)):
             raise BridgeError("Выбери обычный плейлист YouTube Music и трек YouTube Music.")
         changed = api.add_playlist_items(playlist_id, [video_id], duplicates=True)
-        if not isinstance(changed, dict) or changed.get("status") != "STATUS_SUCCEEDED":
+        if not write_succeeded(changed):
             raise BridgeError("YouTube Music не подтвердил добавление. Проверь права на плейлист.")
+        return True
+    if action == "remove_from_playlist":
+        playlist_id, video_id = request["playlist"], request["id"]
+        if (not PLAYLIST_ID.fullmatch(playlist_id) or playlist_id in ("LM", "VLLM")
+                or not VIDEO_ID.fullmatch(video_id)):
+            raise BridgeError("Выбери обычный плейлист YouTube Music и трек YouTube Music.")
+        set_video_id = request.get("item_id")
+        if not isinstance(set_video_id, str) or not set_video_id:
+            data = api.get_playlist(playlist_id, limit=None)
+            set_video_id = next(
+                (item.get("setVideoId") for item in data.get("tracks") or []
+                 if item.get("videoId") == video_id and isinstance(item.get("setVideoId"), str)
+                 and item.get("setVideoId")),
+                None,
+            )
+        if not set_video_id:
+            raise BridgeError("Не удалось найти трек в плейлисте YouTube Music.")
+        changed = api.remove_playlist_items(
+            playlist_id, [{"videoId": video_id, "setVideoId": set_video_id}]
+        )
+        if not write_succeeded(changed):
+            raise BridgeError("YouTube Music не подтвердил удаление трека из плейлиста.")
+        return True
+    if action == "rename_playlist":
+        playlist_id = request["playlist"]
+        title = request["title"].strip()
+        if not PLAYLIST_ID.fullmatch(playlist_id) or playlist_id in ("LM", "VLLM"):
+            raise BridgeError("Выбери обычный плейлист YouTube Music.")
+        if not 0 < len(title) <= 150:
+            raise BridgeError("Название плейлиста должно содержать от 1 до 150 символов.")
+        changed = api.edit_playlist(playlist_id, title=title)
+        if not write_succeeded(changed):
+            raise BridgeError("YouTube Music не подтвердил переименование плейлиста.")
+        return True
+    if action == "delete_playlist":
+        playlist_id = request["playlist"]
+        if not PLAYLIST_ID.fullmatch(playlist_id) or playlist_id in ("LM", "VLLM"):
+            raise BridgeError("Выбери обычный плейлист YouTube Music.")
+        changed = api.delete_playlist(playlist_id)
+        if not write_succeeded(changed):
+            raise BridgeError("YouTube Music не подтвердил удаление плейлиста.")
         return True
     if action == "playlists":
         items = api.get_library_playlists(limit=None)

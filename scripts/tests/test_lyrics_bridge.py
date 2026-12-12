@@ -62,6 +62,17 @@ class LyricsTest(unittest.TestCase):
             self.assertEqual(lyrics_bridge.lookup("Signal", "Artist", 120, timed_only=True), {})
         fetch.assert_called_once()
 
+    def test_blocked_genius_without_lrclib_match_does_not_report_error(self):
+        blocked = HTTPError("https://genius.com", 403, "Forbidden", {}, None)
+        self.addCleanup(blocked.close)
+        with patch.object(lyrics_bridge, "fetch", side_effect=["[]", blocked]):
+            result = lyrics_bridge.lookup("Signal", "Artist", 120)
+        self.assertIsNone(result["lyrics"])
+        self.assertFalse(result["error"])
+        with patch.object(lyrics_bridge, "fetch", side_effect=[OSError("offline"), blocked]):
+            failed = lyrics_bridge.lookup("Signal", "Artist", 120)
+        self.assertTrue(failed["error"])
+
     @unittest.skipUnless(importlib.util.find_spec("ytmusicapi"), "requires the YouTube adapter environment")
     def test_youtube_keeps_the_native_credit_and_timestamps(self):
         line = SimpleNamespace(text="First", start_time=1000, end_time=2000)

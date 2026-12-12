@@ -7,10 +7,10 @@ use tray_icon::{
 };
 
 use super::{Event, Playback};
-use crate::{Message, brand};
+use crate::desktop;
 
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     previous: MenuItem,
     toggle: MenuItem,
     next: MenuItem,
@@ -18,7 +18,7 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn start() -> Option<(Self, Task<Message>)> {
+    pub fn start(icon_variant: desktop::IconVariant) -> Option<(Self, Task<Event>)> {
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "Показать fkmusic", true, None);
         let previous = MenuItem::with_id("previous", "Предыдущий трек", false, None);
@@ -38,7 +38,7 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_tooltip("fkmusic")
-            .with_icon(brand::macos_tray_icon()?)
+            .with_icon(desktop::macos_tray_icon(icon_variant)?)
             .with_menu(Box::new(menu))
             .build()
             .ok()?;
@@ -59,15 +59,18 @@ impl Tray {
         });
         Some((
             Self {
-                _icon: icon,
+                icon,
                 previous,
                 toggle,
                 next,
-                playback: Playback::default(),
+                playback: Playback {
+                    icon: icon_variant,
+                    ..Playback::default()
+                },
             },
             Task::batch([
-                Task::done(Message::Tray(Event::Availability(true))),
-                Task::run(events, Message::Tray),
+                Task::done(Event::Availability(true)),
+                Task::run(events, std::convert::identity),
             ]),
         ))
     }
@@ -76,7 +79,11 @@ impl Tray {
         if self.playback == playback {
             return;
         }
+        let icon_changed = self.playback.icon != playback.icon;
         self.playback = playback;
+        if icon_changed {
+            let _ = self.icon.set_icon(desktop::macos_tray_icon(playback.icon));
+        }
         self.previous.set_enabled(playback.can_go_back);
         self.next.set_enabled(playback.can_advance);
         self.toggle.set_enabled(playback.can_toggle);

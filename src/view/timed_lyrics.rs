@@ -1,8 +1,7 @@
 use std::time::{Duration, Instant};
 
 use iced::{
-    Border, Color, Element, Event, Fill, Font, Length, Pixels, Point, Rectangle, Renderer, Size,
-    Theme,
+    Border, Color, Element, Event, Fill, Length, Pixels, Point, Rectangle, Renderer, Size, Theme,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout,
         renderer::{self, Renderer as _},
@@ -12,8 +11,8 @@ use iced::{
     alignment, mouse, touch, window,
 };
 
-use super::style::{ACCENT, ACCENT_BRIGHT, BORDER_STRONG, MUTED, PAPER, SANS};
-use crate::{Message, lyrics::Lyrics};
+use super::style::{self, STRONG};
+use crate::{app::Message, model::Lyrics};
 
 const INSET: f32 = 16.;
 const SCROLL_GUTTER: f32 = 17.;
@@ -108,10 +107,7 @@ impl State {
                             bounds: text_bounds,
                             size: Pixels(29.),
                             line_height: text::LineHeight::Relative(1.25),
-                            font: Font {
-                                weight: iced::font::Weight::Bold,
-                                ..SANS
-                            },
+                            font: STRONG,
                             align_x: text::Alignment::Left,
                             align_y: alignment::Vertical::Top,
                             shaping: text::Shaping::Auto,
@@ -262,7 +258,7 @@ impl State {
 impl TimedLyrics<'_> {
     fn manual_scroll(&self, shell: &mut Shell<'_, Message>) {
         if self.follow {
-            shell.publish(Message::FollowLyrics(false));
+            shell.publish(Message::PauseLyricsFollow);
         }
         shell.capture_event();
         shell.request_redraw();
@@ -445,12 +441,13 @@ impl Widget<Message, Theme, Renderer> for TimedLyrics<'_> {
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
-        _: &Theme,
+        theme: &Theme,
         _: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let c = style::of(theme);
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
         let Some(clip) = bounds.intersection(viewport) else {
@@ -500,7 +497,7 @@ impl Widget<Message, Theme, Renderer> for TimedLyrics<'_> {
                         quad,
                         Color {
                             a: (background + strength * 0.16) * fade,
-                            ..ACCENT
+                            ..c.accent
                         },
                     );
                     if strength > 0. {
@@ -517,15 +514,15 @@ impl Widget<Message, Theme, Renderer> for TimedLyrics<'_> {
                             },
                             Color {
                                 a: strength * fade,
-                                ..ACCENT_BRIGHT
+                                ..c.accent_bright
                             },
                         );
                     }
                 }
                 let color = Color {
-                    r: MUTED.r + (PAPER.r - MUTED.r) * strength,
-                    g: MUTED.g + (PAPER.g - MUTED.g) * strength,
-                    b: MUTED.b + (PAPER.b - MUTED.b) * strength,
+                    r: c.muted.r + (c.paper.r - c.muted.r) * strength,
+                    g: c.muted.g + (c.paper.g - c.muted.g) * strength,
+                    b: c.muted.b + (c.paper.b - c.muted.b) * strength,
                     a: fade * (0.62 + 0.38 * strength),
                 };
                 renderer.fill_paragraph(
@@ -546,7 +543,7 @@ impl Widget<Message, Theme, Renderer> for TimedLyrics<'_> {
                         border: Border::default().rounded(2.),
                         ..renderer::Quad::default()
                     },
-                    BORDER_STRONG,
+                    c.border_strong,
                 );
             }
         });
@@ -556,7 +553,7 @@ impl Widget<Message, Theme, Renderer> for TimedLyrics<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lyrics::Line;
+    use crate::model::Line;
 
     #[test]
     fn distant_seeks_ease_into_view_and_manual_mode_stops_the_transition() {

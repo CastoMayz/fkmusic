@@ -6,6 +6,7 @@ const MAX_SESSION: usize = 256 * 1024;
 pub enum AccountKind {
     Vk,
     YouTube,
+    SoundCloud,
 }
 
 impl AccountKind {
@@ -13,6 +14,7 @@ impl AccountKind {
         match self {
             Self::Vk => "vk-web-session",
             Self::YouTube => "youtube-web-session",
+            Self::SoundCloud => "soundcloud-web-session",
         }
     }
 }
@@ -21,6 +23,13 @@ fn decode_session(kind: AccountKind, bytes: &[u8]) -> Result<Value, String> {
     let session =
         serde_json::from_slice::<Value>(bytes).map_err(|_| "Сохранённая сессия повреждена")?;
     if matches!(kind, AccountKind::YouTube) && session.is_object() {
+        return Ok(session);
+    }
+    if matches!(kind, AccountKind::SoundCloud)
+        && session["oauth_token"]
+            .as_str()
+            .is_some_and(|token| !token.trim().is_empty())
+    {
         return Ok(session);
     }
     if session["owner"].as_i64().is_some_and(|id| id > 0)
@@ -41,10 +50,10 @@ fn encode_session(session: &Value) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
-pub use platform::{clear, load, save};
+pub use backend::{clear, load, save};
 
 #[cfg(not(target_os = "macos"))]
-mod platform {
+mod backend {
     use std::{io::ErrorKind, process::Stdio, time::Duration};
 
     use tokio::{io::AsyncWriteExt, process::Command};
@@ -54,13 +63,14 @@ mod platform {
     const TIMEOUT: Duration = Duration::from_secs(8);
 
     fn command(kind: AccountKind, operation: &str) -> Result<Command, String> {
-        let profile = crate::library::default_dir()?;
+        let profile = crate::desktop::data_dir()?;
         let mut command = Command::new("secret-tool");
         command.arg(operation);
         if operation == "store" {
             command.arg(match kind {
                 AccountKind::Vk => "--label=fkmusic — вход в ВК",
                 AccountKind::YouTube => "--label=fkmusic — вход в YouTube Music",
+                AccountKind::SoundCloud => "--label=fkmusic — вход в SoundCloud",
             });
         }
         command
@@ -130,7 +140,7 @@ mod platform {
 }
 
 #[cfg(target_os = "macos")]
-mod platform {
+mod backend {
     use security_framework::passwords::{
         PasswordOptions, delete_generic_password, generic_password, set_generic_password,
     };

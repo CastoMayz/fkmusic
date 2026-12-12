@@ -9,15 +9,17 @@ use iced::{Color, Task, widget::image::Handle};
 use image::{ImageReader, Limits};
 use tokio::{io::AsyncReadExt, process::Command};
 
-use crate::{Message, source::checked_artwork};
+use crate::model::checked_artwork;
 
 const CONCURRENT: usize = 6;
 const THUMBNAIL_CACHE_SIZE: usize = 256;
-const COVER_CACHE_SIZE: usize = 4;
+const COVER_CACHE_SIZE: usize = 6;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const THUMBNAIL: u32 = 160;
 const COVER_EDGE: u32 = 960;
 const FAILURE_RETRY: Duration = Duration::from_secs(12);
+
+pub type Palette = [Color; 3];
 
 #[derive(Clone, Copy)]
 pub enum ArtworkKind {
@@ -41,7 +43,7 @@ struct ImageCache {
 enum ImageEntry {
     Ready {
         handle: Handle,
-        accent: Option<Color>,
+        palette: Option<Palette>,
     },
     RetryAfter(Instant),
 }
@@ -54,9 +56,9 @@ impl ImageCache {
         }
     }
 
-    fn accent(&self, url: &str) -> Option<Color> {
+    fn palette(&self, url: &str) -> Option<Palette> {
         match self.images.get(url)? {
-            ImageEntry::Ready { accent, .. } => *accent,
+            ImageEntry::Ready { palette, .. } => *palette,
             ImageEntry::RetryAfter(_) => None,
         }
     }
@@ -84,10 +86,31 @@ impl Artwork {
         self.covers.get(url)
     }
 
-    pub fn accent(&self, url: &str) -> Option<Color> {
+    pub fn palette(&self, url: &str) -> Option<Palette> {
         self.thumbnails
-            .accent(url)
-            .or_else(|| self.covers.accent(url))
+            .palette(url)
+            .or_else(|| self.covers.palette(url))
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.thumbnails
+            .images
+            .values()
+            .filter(|entry| matches!(entry, ImageEntry::Ready { .. }))
+            .count()
+            + self
+                .covers
+                .images
+                .values()
+                .filter(|entry| matches!(entry, ImageEntry::Ready { .. }))
+                .count()
+    }
+
+    pub fn clear(&mut self) {
+        self.thumbnails.images.clear();
+        self.thumbnails.order.clear();
+        self.covers.images.clear();
+        self.covers.order.clear();
     }
 
     fn cache_mut(&mut self, kind: ArtworkKind) -> &mut ImageCache {
@@ -113,8 +136,8 @@ impl Artwork {
         let entry = image.map_or_else(
             || ImageEntry::RetryAfter(Instant::now() + FAILURE_RETRY),
             |handle| {
-                let accent = sample_accent(&handle);
-                ImageEntry::Ready { handle, accent }
+                let palette = sample_palette(&handle);
+                ImageEntry::Ready { handle, palette }
             },
         );
         cache.images.insert(url, entry);
@@ -124,7 +147,7 @@ impl Artwork {
         &mut self,
         covers: impl IntoIterator<Item = (&'a str, &'a [String])>,
         thumbnails: impl IntoIterator<Item = (&'a str, &'a [String])>,
-    ) -> Task<Message> {
+    ) -> Task<(ArtworkKind, String, Option<Handle>)> {
         let urls = covers
             .into_iter()
             .map(|(url, alternatives)| (ArtworkKind::Cover, url, alternatives))
@@ -149,7 +172,7 @@ impl Artwork {
                     let handle = download_artwork(&url, &alternatives, kind).await;
                     (url, handle)
                 },
-                move |(url, image)| Message::ArtworkLoaded(kind, url, image),
+                move |(url, image)| (kind, url, image),
             ));
         }
         Task::batch(tasks)
@@ -157,12 +180,33 @@ impl Artwork {
 }
 
 async fn download_artwork(url: &str, alternatives: &[String], kind: ArtworkKind) -> Option<Handle> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        for address in std::iter::once(url).chain(alternatives.iter().take(2).map(String::as_str)) {
-            if let Some(image) = download(address, kind).await {
-                return Some(image);
-            }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut best = None;
+    let mut best_edge = 0;
+    let limit = match kind {
+        ArtworkKind::Thumbnail => 2,
+        ArtworkKind::Cover => 3,
+    };
+    for address in std::iter::once(url).chain(alternatives.iter().take(limit).map(String::as_str)) {
+        let Ok(image) = tokio::time::timeout_at(deadline, download(address, kind)).await else {
+            break;
+        };
+        let Some(image @ Handle::Rgba { width, height, .. }) = image else {
+            continue;
+        };
+        let edge = width.min(height);
+        if matches!(kind, ArtworkKind::Thumbnail) || edge >= COVER_EDGE {
+            return Some(image);
         }
+        if edge > best_edge {
+            best_edge = edge;
+            best = Some(image);
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    tokio::time::timeout_at(deadline, async {
         tokio::time::sleep(Duration::from_millis(350)).await;
         download(url, kind).await
     })
@@ -245,58 +289,61 @@ fn prepare_image(bytes: Vec<u8>, kind: ArtworkKind) -> Option<Handle> {
     ))
 }
 
-fn sample_accent(handle: &Handle) -> Option<Color> {
-    let Handle::Rgba { pixels, .. } = handle else {
+fn sample_palette(handle: &Handle) -> Option<Palette> {
+    let Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    } = handle
+    else {
         return None;
     };
     let rgba = pixels.as_chunks::<4>().0;
-    if rgba.is_empty() {
+    let (width, height) = (*width as usize, *height as usize);
+    if width == 0 || height == 0 || width.checked_mul(height)? != rgba.len() {
         return None;
     }
-    let step = (rgba.len() / 256).max(1);
-    let mut best_score = 0.0_f32;
-    let mut best = None;
-    let mut sum = [0.0_f32; 3];
-    let mut count = 0.0_f32;
-
-    for pixel in rgba.iter().step_by(step) {
-        let alpha = f32::from(pixel[3]) / 255.;
-        if alpha < 0.5 {
-            continue;
-        }
-        let r = f32::from(pixel[0]) / 255.;
-        let g = f32::from(pixel[1]) / 255.;
-        let b = f32::from(pixel[2]) / 255.;
-        sum[0] += r;
-        sum[1] += g;
-        sum[2] += b;
-        count += 1.;
-
-        let max = r.max(g).max(b);
-        let min = r.min(g).min(b);
-        let chroma = max - min;
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if !(0.08..=0.88).contains(&lum) {
-            continue;
-        }
-        let mid_weight = 1. - ((lum - 0.45).abs() * 1.4).min(0.8);
-        let score = chroma * (0.45 + 0.55 * mid_weight);
-        if score > best_score {
-            best_score = score;
-            best = Some((r, g, b));
+    const GRID: usize = 16;
+    let mut regions = [[0.; 4]; 3];
+    for row in 0..GRID {
+        let y = (2 * row + 1) * height / (2 * GRID);
+        for column in 0..GRID {
+            let x = (2 * column + 1) * width / (2 * GRID);
+            let [r, g, b, alpha] = rgba[y * width + x].map(|value| f32::from(value) / 255.);
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            // Let colored areas contribute more than small white or black details.
+            let weight = alpha * (0.25 + chroma) * (1. - (2. * luminance - 1.).abs() * 0.6);
+            let region = if row >= GRID / 2 {
+                2
+            } else {
+                usize::from(column >= GRID / 2)
+            };
+            for (sum, value) in regions[region].iter_mut().zip([r, g, b, 1.]) {
+                *sum += weight * value;
+            }
         }
     }
 
-    let (r, g, b) =
-        best.or_else(|| (count > 0.).then_some((sum[0] / count, sum[1] / count, sum[2] / count)))?;
-    // Keep atmospheric backdrop colors rich and balanced for dark surfaces.
-    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.01);
-    let scale = (0.38 / lum).clamp(0.65, 1.85);
-    Some(Color::from_rgb(
-        (r * scale).clamp(0.08, 0.92),
-        (g * scale).clamp(0.06, 0.85),
-        (b * scale).clamp(0.08, 0.92),
-    ))
+    let total = regions.iter().fold([0.; 4], |mut total, region| {
+        for (sum, value) in total.iter_mut().zip(region) {
+            *sum += value;
+        }
+        total
+    });
+    (total[3] > 0.).then(|| {
+        regions.map(|region| {
+            let [r, g, b, weight] = if region[3] > 0. { region } else { total };
+            let luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / weight;
+            let scale = (0.42 / luminance.max(0.01)).clamp(0.55, 1.65) / weight;
+            Color::from_rgb(
+                (r * scale).min(1.),
+                (g * scale).min(1.),
+                (b * scale).min(1.),
+            )
+        })
+    })
 }
 
 #[cfg(test)]
@@ -364,8 +411,17 @@ mod tests {
     }
 
     #[test]
-    fn completed_artwork_extracts_a_usable_accent_color() {
-        let image = image::RgbaImage::from_pixel(32, 32, image::Rgba([210, 40, 75, 255]));
+    fn completed_artwork_caches_colors_from_separate_cover_regions() {
+        let image = image::RgbaImage::from_fn(32, 32, |x, y| {
+            let rgb = if y >= 16 {
+                [35, 70, 220, 255]
+            } else if x < 16 {
+                [210, 40, 75, 255]
+            } else {
+                [25, 190, 65, 255]
+            };
+            image::Rgba(rgb)
+        });
         let handle = Handle::from_rgba(image.width(), image.height(), image.into_raw());
         let mut artwork = Artwork::default();
         artwork.complete(
@@ -373,7 +429,9 @@ mod tests {
             "https://okcdn.ru/accent.jpg".into(),
             Some(handle),
         );
-        let accent = artwork.accent("https://okcdn.ru/accent.jpg").unwrap();
-        assert!(accent.r > accent.g && accent.r > accent.b);
+        let [red, green, blue] = artwork.palette("https://okcdn.ru/accent.jpg").unwrap();
+        assert!(red.r > red.g && red.r > red.b);
+        assert!(green.g > green.r && green.g > green.b);
+        assert!(blue.b > blue.r && blue.b > blue.g);
     }
 }
