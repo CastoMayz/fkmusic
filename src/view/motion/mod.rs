@@ -1,9 +1,16 @@
 pub(in crate::view) mod ambient;
 pub(in crate::view) mod animate;
 pub(in crate::view) mod cover;
+mod dropdown;
+pub(in crate::view) use dropdown::dropdown;
+pub(in crate::view) mod hover;
 pub(in crate::view) mod marquee;
 pub(in crate::view) mod page;
 pub(in crate::view) mod player;
 pub(in crate::view) mod switcher;
 pub(in crate::view) mod title;
 pub(in crate::view) mod track_slide;
+mod wave_tile;
+pub(in crate::view) use wave_tile::wave_tile;
+pub(in crate::view) mod controls;
+mod motion_value;

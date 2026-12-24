@@ -17,6 +17,19 @@ class WebTest(unittest.TestCase):
         website.http = SimpleNamespace(cookies=SimpleNamespace(jar=CookieJar()))
         return website
 
+    def test_qr_device_name(self):
+        for platform, label in [("darwin", "macOS"), ("linux", "Linux")]:
+            website = self.website()
+            website.request = lambda *a, **k: SimpleNamespace(text='window.init={"auth":{"host_app_id":7913379}};')
+            website.api = unittest.mock.Mock(side_effect=[
+                {"token": "fixture"}, {"code_auth_verification_hash": "fixture"},
+                web.WebError("stop")])
+            with patch.object(sys, "platform", platform), self.assertRaisesRegex(web.WebError, "stop"):
+                website.qr_login()
+            method, params = website.api.call_args.args
+            self.assertEqual(method, "auth.getAuthCode")
+            self.assertEqual(params["device_name"], f"fkmusic on {label}")
+
     def test_qr_approval_keeps_challenge_and_session_separate(self):
         website = self.website()
         init = {"auth": {"host_app_id": 7913379}}

@@ -1,5 +1,10 @@
 use crate::model::{PlaybackCollection, Repeat, Track};
 
+pub enum RepeatChange {
+    Cycle,
+    Set(Repeat),
+}
+
 struct Item {
     position: usize,
     manual: bool,
@@ -31,16 +36,15 @@ impl Queue {
         self.repeat
     }
 
-    pub fn cycle_repeat(&mut self) {
-        self.repeat = self.repeat.cycle();
+    pub fn change_repeat(&mut self, change: RepeatChange) {
+        self.repeat = match change {
+            RepeatChange::Cycle => self.repeat.cycle(),
+            RepeatChange::Set(mode) => mode,
+        };
     }
 
     pub fn is_repeat_one(&self) -> bool {
         self.repeat == Repeat::One
-    }
-
-    pub fn set_repeat(&mut self, repeat: Repeat) {
-        self.repeat = repeat;
     }
 
     pub fn shuffle(&self) -> bool {
@@ -236,7 +240,7 @@ mod tests {
         );
         assert!(queue.advance(true).unwrap().same(&tracks[2]));
         assert!(queue.advance(true).is_none());
-        queue.set_repeat(Repeat::All);
+        queue.change_repeat(RepeatChange::Set(Repeat::All));
         for expected in &tracks {
             assert!(queue.advance(true).unwrap().same(expected));
         }
@@ -266,7 +270,7 @@ mod tests {
         assert!(queue.advance(false).unwrap().same(&tracks[2]));
         assert!(queue.advance(false).unwrap().same(&tracks[1]));
         assert!(queue.advance(false).is_none());
-        queue.set_repeat(Repeat::All);
+        queue.change_repeat(RepeatChange::Set(Repeat::All));
         assert!(queue.advance(true).unwrap().same(&tracks[2]));
         assert!(queue.advance(true).unwrap().same(&tracks[1]));
     }

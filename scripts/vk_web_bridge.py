@@ -304,7 +304,8 @@ class Website:
             "auth." + method, {"client_id": APP, **values}, auth=True, version=version)
         anonymous = call("getAnonymToken", {})["token"]
         data = call("getQrAuthData", {"app_id": APP, "origin": SITE, "lang": "0"})
-        qr = call("getAuthCode", {"device_name": "fkmusic on Linux", "auth_code_flow": "0",
+        system = {"darwin": "macOS", "linux": "Linux"}.get(sys.platform, sys.platform)
+        qr = call("getAuthCode", {"device_name": f"fkmusic on {system}", "auth_code_flow": "0",
                   "verification_hash": data["code_auth_verification_hash"], "force_regenerate": "1",
                   "anonymous_token": anonymous}, "5.126")
         if not trusted_url(qr["auth_url"], {"qr.vk.ru", "id.vk.ru", "vk.ru", "qr.vk.com", "id.vk.com", "vk.com"}):

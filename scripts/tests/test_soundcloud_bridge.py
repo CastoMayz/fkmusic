@@ -1,11 +1,32 @@
 import json
 import sys
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import soundcloud_bridge as sc
 import soundcloud_login as sc_login
+
+
+class NetworkErrorTest(unittest.TestCase):
+    def test_timeout_and_connection_errors_hide_transport_details(self):
+        client = sc.HttpClient()
+        for code, expected in [(28, "не ответил вовремя"), (7, "Проверь соединение")]:
+            error = Exception("curl: private details")
+            error.code = code
+            client._session = Mock()
+            client._session.request.side_effect = error
+            with self.assertRaisesRegex(sc.BridgeError, expected) as caught:
+                client.request("GET", sc.WEB_BASE)
+            self.assertNotIn("private", str(caught.exception))
+
+    def test_urlopen_timeout_matches_curl_timeout(self):
+        client = sc.HttpClient()
+        client._session = None
+        with patch.object(sc, "urlopen", side_effect=sc.URLError(TimeoutError())):
+            with self.assertRaisesRegex(sc.BridgeError, "не ответил вовремя"):
+                client.request("GET", sc.WEB_BASE)
 
 
 class FakeHttp:

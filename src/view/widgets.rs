@@ -1,3 +1,4 @@
+use crate::app::playlists::Action as Playlist;
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Color, ContentFit, Element, Fill};
 
@@ -13,15 +14,76 @@ use crate::{
 
 use super::{
     icons::{self, Icon},
-    motion::{animate, switcher},
+    motion::{animate, controls, switcher},
     style,
 };
 
-pub(in crate::view) fn platform_icon(platform: Platform) -> Icon {
-    match platform {
-        Platform::Vk => Icon::PlatformVk,
-        Platform::YouTube => Icon::PlatformYouTube,
-        Platform::SoundCloud => Icon::PlatformSoundCloud,
+#[derive(Clone, Copy)]
+pub(in crate::view) enum Control {
+    Sm,
+    Md,
+    Lg,
+}
+
+impl Control {
+    fn metrics(self) -> (f32, f32, f32) {
+        // Height, horizontal inset, font size. All controls share an 18px baseline box.
+        match self {
+            Self::Sm => (32., 14., 13.),
+            Self::Md => (36., 16., 14.),
+            Self::Lg => (40., 18., 15.),
+        }
+    }
+
+    pub(in crate::view) fn label<'a>(self, label: &'a str) -> iced::widget::Text<'a> {
+        text(label)
+            .size(self.metrics().2)
+            .font(style::STRONG)
+            .line_height(iced::widget::text::LineHeight::Absolute(18.into()))
+    }
+
+    pub(in crate::view) fn padding(self, left_trim: f32, right_trim: f32) -> iced::Padding {
+        let (height, inset, _) = self.metrics();
+        let vertical = (height - 18.) / 2.;
+        iced::Padding {
+            top: vertical,
+            bottom: vertical,
+            left: inset - left_trim,
+            right: inset - right_trim,
+        }
+    }
+
+    pub(in crate::view) fn action<'a>(self, label: &'a str) -> iced::widget::Button<'a, Message> {
+        button(self.label(label)).padding(self.padding(0., 0.))
+    }
+
+    pub(in crate::view) fn input<'a>(
+        self,
+        placeholder: &str,
+        value: &str,
+    ) -> iced::widget::TextInput<'a, Message> {
+        text_input(placeholder, value)
+            .size(14)
+            .line_height(iced::widget::text::LineHeight::Absolute(18.into()))
+            .padding([(self.metrics().0 - 18.) / 2., 12.])
+            .style(style::input_style)
+    }
+
+    pub(in crate::view) fn with_icon<'a>(
+        self,
+        label: &'a str,
+        icon: Icon,
+        color: Color,
+    ) -> iced::widget::Button<'a, Message> {
+        let glyph = icons::draw_sized(icon, color, 16.);
+        let label = self.label(label);
+        // Compensate for whitespace inside the 24-unit glyph viewbox.
+        let (content, padding) = match icon {
+            Icon::ChevronRight => (row![label, glyph], self.padding(0., 6.)),
+            Icon::Play => (row![glyph, label], self.padding(5., 0.)),
+            _ => (row![glyph, label], self.padding(2., 0.)),
+        };
+        button(content.spacing(6).align_y(Alignment::Center)).padding(padding)
     }
 }
 
@@ -263,26 +325,27 @@ fn local_playlist_card_inner<'a>(
             ..Default::default()
         }
     });
+    let mut labels = column![text(title)
+        .size(14)
+        .font(style::STRONG)
+        .color(c.paper)
+        .wrapping(if favorites {
+            text::Wrapping::Word
+        } else {
+            text::Wrapping::None
+        })];
+    if !favorites {
+        labels = labels.push(
+            text("Плейлист fk")
+                .size(12)
+                .color(c.muted)
+                .wrapping(text::Wrapping::None),
+        );
+    }
     let mut inner = column![
-        row![
-            badge,
-            column![
-                text(title)
-                    .size(14)
-                    .font(style::STRONG)
-                    .color(c.paper)
-                    .wrapping(text::Wrapping::None),
-                text("Плейлист fk")
-                    .size(12)
-                    .color(c.muted)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(3)
-            .width(Fill)
-            .clip(true),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        row![badge, labels.spacing(3).width(Fill).clip(true)]
+            .spacing(12)
+            .align_y(Alignment::Center),
     ]
     .spacing(10);
     if let Some(busy) = picking_busy {
@@ -322,12 +385,12 @@ fn local_playlist_card_inner<'a>(
     }
     let message = match picking_busy {
         Some(true) => None,
-        Some(false) => Some(Message::AddToLocalPlaylist(id)),
+        Some(false) => Some(Message::Playlist(Playlist::AddToLocal(id))),
         None => Some(Message::Page(Page::Library(Some(id)))),
     };
     button(inner)
         .width(PLAYLIST_CARD_WIDTH)
-        .padding(12)
+        .padding(style::CARD_PADDING)
         .style(style::card_button)
         .on_press_maybe(message)
         .into()
@@ -349,19 +412,15 @@ pub(in crate::view) fn track_list<'a>(
     page: Page,
     rows: iced::widget::Column<'a, Message>,
 ) -> Element<'a, Message> {
-    scrollable(rows.padding(iced::Padding {
-        right: style::SCROLL_GUTTER,
-        bottom: 20.,
-        ..Default::default()
-    }))
-    .direction(style::vertical_scrollbar())
-    .style(style::scroll_style)
-    .id(track_list_id(page))
-    .on_scroll(move |viewport| {
-        Message::TrackScroll(page, viewport.absolute_offset().y, viewport.bounds().height)
-    })
-    .height(Fill)
-    .into()
+    scrollable(rows.padding(style::scroll_padding()))
+        .direction(style::vertical_scrollbar())
+        .style(style::scroll_style)
+        .id(track_list_id(page))
+        .on_scroll(move |viewport| {
+            Message::TrackScroll(page, viewport.absolute_offset().y, viewport.bounds().height)
+        })
+        .height(Fill)
+        .into()
 }
 
 pub(in crate::view) fn playlist_edit_controls<'a>(
@@ -375,20 +434,19 @@ pub(in crate::view) fn playlist_edit_controls<'a>(
         let trimmed = value.trim();
         let valid = !trimmed.is_empty() && trimmed.chars().count() <= 150 && !busy;
         return row![
-            text_input("Новое название плейлиста", value)
-                .on_input(Message::PlaylistPromptInput)
-                .on_submit(Message::ConfirmPlaylistPrompt)
-                .style(style::input_style)
-                .padding(7)
+            Control::Sm
+                .input("Новое название плейлиста", value)
+                .on_input(|value| Message::Playlist(Playlist::PromptInput(value)))
+                .on_submit(Message::Playlist(Playlist::ConfirmPrompt))
                 .width(210),
-            button("Сохранить")
-                .padding([7, 14])
+            Control::Sm
+                .action("Сохранить")
                 .style(style::primary_button)
-                .on_press_maybe(valid.then_some(Message::ConfirmPlaylistPrompt)),
-            button("Отмена")
-                .padding([7, 14])
+                .on_press_maybe(valid.then_some(Message::Playlist(Playlist::ConfirmPrompt))),
+            Control::Sm
+                .action("Отмена")
                 .style(style::secondary_button)
-                .on_press_maybe((!busy).then_some(Message::CancelPlaylistPrompt)),
+                .on_press_maybe((!busy).then_some(Message::Playlist(Playlist::CancelPrompt))),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -398,29 +456,27 @@ pub(in crate::view) fn playlist_edit_controls<'a>(
     }
     if deleting {
         return row![
-            text("Удалить плейлист?")
-                .size(13)
-                .style(style::text_error),
-            button(text("Да, удалить").size(13).style(style::text_error))
-                .padding([7, 14])
+            text("Удалить плейлист?").size(13).style(style::text_error),
+            button(Control::Sm.label("Да, удалить").style(style::text_error))
+                .padding(Control::Sm.padding(0., 0.))
                 .style(style::secondary_button)
-                .on_press_maybe((!busy).then_some(Message::ConfirmPlaylistPrompt)),
-            button("Отмена")
-                .padding([7, 14])
+                .on_press_maybe((!busy).then_some(Message::Playlist(Playlist::ConfirmPrompt))),
+            Control::Sm
+                .action("Отмена")
                 .style(style::secondary_button)
-                .on_press_maybe((!busy).then_some(Message::CancelPlaylistPrompt)),
+                .on_press_maybe((!busy).then_some(Message::Playlist(Playlist::CancelPrompt))),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
         .into();
     }
     row![
-        button("Переименовать")
-            .padding([7, 14])
+        Control::Sm
+            .action("Переименовать")
             .style(style::secondary_button)
             .on_press_maybe((!busy).then_some(on_rename)),
-        button("Удалить")
-            .padding([7, 14])
+        Control::Sm
+            .action("Удалить")
             .style(style::secondary_button)
             .on_press_maybe((!busy).then_some(on_delete)),
     ]
@@ -458,6 +514,8 @@ pub(in crate::view) fn track_row_with_play(
     let services = app.service_status();
     let is_current = playback.track.is_some_and(|current| current.same(track));
     let is_playing = is_current && playback.playing;
+    let toggle = is_current && playback.has_audio;
+    let on_play = if toggle { Message::Toggle } else { on_play };
 
     let length = timestamp(track.seconds.into());
     let title_color = if is_current {
@@ -523,64 +581,68 @@ pub(in crate::view) fn track_row_with_play(
         actions = actions.push(small_icon(Icon::Close, c.muted, hint, action));
     }
 
-    let play_slot: Element<'static, Message> = if is_playing {
-        iced::widget::tooltip(
-            button(
-                container(animate::equalizer(
-                    playback.meter,
-                    true,
-                    c.accent_bright,
-                    16.,
-                    13.,
-                ))
-                .center_x(32)
-                .center_y(32),
-            )
-            .padding(0)
-            .style(style::ghost_button(true))
-            .on_press(on_play),
+    let indicator: Element<'static, Message> = if is_playing {
+        container(animate::equalizer(
+            playback.meter,
+            true,
+            Color::WHITE,
+            16.,
+            13.,
+        ))
+        .center_x(40)
+        .center_y(40)
+        .into()
+    } else {
+        container(icons::draw_sized(Icon::Play, Color::WHITE, 18.))
+            .center_x(40)
+            .center_y(40)
+            .into()
+    };
+    let track_cover = cover(app, Some(track), 40.);
+    super::motion::hover::row(is_current, |hover| {
+        let play_cover = iced::widget::tooltip(
+            button(hover.overlay(track_cover, indicator, 8., is_playing))
+                .padding(0)
+                .style(button::text)
+                .on_press(on_play),
             container(
-                text("Воспроизвести заново")
-                    .size(12)
-                    .style(style::text_paper),
+                text(if is_playing {
+                    "Пауза"
+                } else if toggle {
+                    "Продолжить"
+                } else {
+                    "Воспроизвести"
+                })
+                .size(12)
+                .style(style::text_paper),
             )
             .padding([5, 9])
             .style(style::tooltip_box),
             iced::widget::tooltip::Position::Top,
-        )
-        .into()
-    } else {
-        small_icon(
-            Icon::Play,
-            if is_current { c.accent_bright } else { c.paper },
-            "Воспроизвести",
-            Some(on_play),
-        )
-    };
+        );
 
-    container(
-        row![
-            play_slot,
-            cover(app, Some(track), 40.),
-            column![title, track_byline(app, track)]
-                .spacing(3)
-                .width(Fill)
-                .clip(true),
-            text(length)
-                .size(12)
-                .font(style::MONO)
-                .color(if is_current { c.paper } else { c.dim })
-                .width(46),
-            actions,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(11),
-    )
-    .width(Fill)
-    .height(TRACK_ROW_HEIGHT - 6.)
-    .padding([7, 10])
-    .style(style::track_row_style(is_current))
-    .into()
+        container(
+            row![
+                play_cover,
+                column![title, track_byline(app, track)]
+                    .spacing(3)
+                    .width(Fill)
+                    .clip(true),
+                text(length)
+                    .size(12)
+                    .font(style::MONO)
+                    .color(if is_current { c.paper } else { c.dim })
+                    .width(46),
+                actions,
+            ]
+            .align_y(Alignment::Center)
+            .spacing(12),
+        )
+        .width(Fill)
+        .height(TRACK_ROW_HEIGHT - 6.)
+        .padding([7, 12])
+        .into()
+    })
 }
 
 pub(in crate::view) fn cover<'a>(
@@ -596,7 +658,7 @@ pub(in crate::view) fn artwork<'a>(
     url: Option<&str>,
     size: f32,
 ) -> Element<'a, Message> {
-    let radius = (size * 0.14).clamp(6., 14.);
+    let radius = (size * 0.20).clamp(8., 14.);
     if let Some(handle) = url.and_then(|url| app.artwork_thumb(url)) {
         return container(animate::fade_image(
             handle,
@@ -700,7 +762,7 @@ pub(in crate::view) fn track_byline_sized(
         let c = style::colors(app);
         let platform = track.platform();
         let tone = style::platform_tone(platform, c.is_light);
-        icons::draw_sized(platform_icon(platform), tone.bright, 12.)
+        icons::draw_sized(icons::platform_icon(platform), tone.bright, 12.)
     });
     let byline = move |value: String| {
         let label = text(value).size(font_size).style(style::text_muted);
@@ -812,7 +874,7 @@ pub(in crate::view) fn track_actions(app: &App, track: &Track) -> Element<'stati
             Icon::Playlists,
             c.muted,
             "Добавить в плейлист",
-            (!remote_busy).then(|| Message::ChooseRemotePlaylist(track.clone())),
+            (!remote_busy).then(|| Message::Playlist(Playlist::ChooseRemote(track.clone()))),
         )
     });
     row![
@@ -826,7 +888,6 @@ pub(in crate::view) fn track_actions(app: &App, track: &Track) -> Element<'stati
 }
 
 fn dislike_button(app: &App, track: &Track) -> Element<'static, Message> {
-    let c = style::colors(app);
     let services = app.service_status();
     let disliked = app.is_disliked(track);
     let hint = match track.platform() {
@@ -859,20 +920,20 @@ fn dislike_button(app: &App, track: &Track) -> Element<'static, Message> {
             }
         }
     };
-    small_icon(
+    rating_button(
+        app,
+        track,
         if disliked {
             Icon::ThumbDownFilled
         } else {
             Icon::ThumbDown
         },
-        if disliked { c.error } else { c.muted },
         hint,
-        Some(Message::Dislike(track.clone())),
+        (!app.dislike_pending(track)).then(|| Message::Dislike(track.clone())),
     )
 }
 
 fn favorite_button(app: &App, track: &Track) -> Element<'static, Message> {
-    let c = style::colors(app);
     let services = app.service_status();
     let liked = app.is_favorite(track);
     let hint = match track.platform() {
@@ -905,15 +966,29 @@ fn favorite_button(app: &App, track: &Track) -> Element<'static, Message> {
             }
         }
     };
-    small_icon(
+    rating_button(
+        app,
+        track,
         if liked {
             Icon::HeartFilled
         } else {
             Icon::Heart
         },
-        if liked { c.accent_bright } else { c.muted },
         hint,
         Some(Message::Favorite(track.clone())),
+    )
+}
+
+fn rating_button(
+    app: &App,
+    track: &Track,
+    icon: Icon,
+    hint: &'static str,
+    action: Option<Message>,
+) -> Element<'static, Message> {
+    icon_tooltip(
+        controls::control(icon, false, Some(track), app.animations_enabled(), action),
+        hint,
     )
 }
 
@@ -929,11 +1004,22 @@ pub(in crate::view) fn small_icon(
     } else {
         icons::draw_sized(icon, color, 15.)
     };
-    iced::widget::tooltip(
+    icon_tooltip(
         button(container(glyph).center_x(30).center_y(30))
             .padding(0)
             .style(style::ghost_button(false))
-            .on_press_maybe(message),
+            .on_press_maybe(message)
+            .into(),
+        hint,
+    )
+}
+
+fn icon_tooltip(
+    content: Element<'static, Message>,
+    hint: &'static str,
+) -> Element<'static, Message> {
+    iced::widget::tooltip(
+        content,
         container(text(hint).size(12).style(style::text_paper))
             .padding([5, 9])
             .style(style::tooltip_box),

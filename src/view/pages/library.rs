@@ -1,25 +1,29 @@
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use crate::app::playlists::Action as Playlist;
+use crate::view::widgets::Control;
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Border, Element, Fill};
 
 use crate::{
-    app::{App, Message},
+    app::{App, LibraryView, Message},
     library::FAVORITES,
     model::{Page, PlaylistPrompt},
     view::{
         icons::{self, Icon},
         style,
         widgets::{
-            empty, gutter, heading, loading_box, playlist_edit_controls, small_icon, track_list,
-            track_row,
+            empty, gutter, heading, loading_box, playlist_edit_controls, track_list, track_row,
         },
     },
 };
 
-pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Message> {
+pub(in crate::view) fn view<'a>(
+    app: &'a App,
+    playlist: Option<i64>,
+    library: LibraryView<'a>,
+) -> Element<'a, Message> {
     let c = style::colors(app);
-    let library = app.library_view();
     let playback = app.playback_view();
-    let page = app.page();
+    let page = Page::Library(playlist);
     let name = if playlist == Some(FAVORITES) {
         "Локальное избранное"
     } else {
@@ -28,31 +32,33 @@ pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Mes
             .map_or("На устройстве", |(_, label)| label.as_str())
     };
     let create = row![
-        text_input("Новый плейлист", library.new_playlist_name)
-            .on_input(Message::PlaylistName)
-            .on_submit(Message::CreatePlaylist)
-            .style(style::input_style)
-            .padding(9)
+        Control::Md
+            .input("Новый плейлист", library.new_playlist_name)
+            .on_input(|value| Message::Playlist(Playlist::LocalName(value)))
+            .on_submit(Message::Playlist(Playlist::CreateLocal))
             .width(220),
-        button("Создать")
-            .padding([9, 16])
+        Control::Md
+            .action("Создать")
             .style(style::secondary_button)
             .on_press_maybe(
-                (!library.new_playlist_name.trim().is_empty()).then_some(Message::CreatePlaylist)
+                (!library.new_playlist_name.trim().is_empty()).then_some(Message::Playlist(Playlist::CreateLocal))
             ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
     let back = Page::Playlists;
-    let mut col = column![
+    let mut col = column![gutter(
         row![
-            small_icon(Icon::Back, c.paper, "Назад", Some(Message::Page(back))),
+            Control::Sm
+                .with_icon("Назад", Icon::Back, c.paper)
+                .style(style::secondary_button)
+                .on_press(Message::Page(back)),
             heading(name),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-    ]
+    )]
     .spacing(14)
     .height(Fill);
     if playlist.is_none() {
@@ -124,7 +130,7 @@ pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Mes
             .on_press(Message::Page(Page::Library(Some(*id))))
             .into()
         });
-        col = col.push(create);
+        col = col.push(gutter(create));
         if !library.playlists.is_empty() {
             col = col.push(gutter(
                 scrollable(
@@ -141,10 +147,9 @@ pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Mes
         }
     }
     col = col.push(gutter(
-        text_input("Поиск по сохранённым трекам", library.query)
-            .on_input(Message::LibraryQuery)
-            .style(style::input_style)
-            .padding(10),
+        Control::Md
+            .input("Поиск по сохранённым трекам", library.query)
+            .on_input(Message::LibraryQuery),
     ));
 
     if let Some(id) = playlist.filter(|id| *id != FAVORITES) {
@@ -158,25 +163,25 @@ pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Mes
             library.prompt,
             Some(PlaylistPrompt::DeleteLocal { id: current }) if *current == id
         );
-        col = col.push(
+        col = col.push(gutter(
             row![
-                button("Добавить текущий трек")
-                    .padding([8, 16])
+                Control::Md
+                    .action("Добавить текущий трек")
                     .style(style::secondary_button)
-                    .on_press_maybe(playback.active_track.map(|_| Message::AddCurrent(id))),
+                    .on_press_maybe(playback.active_track.map(|_| Message::Playlist(Playlist::AddCurrent(id)))),
                 playlist_edit_controls(
                     rename_value,
                     deleting,
                     false,
-                    Message::StartRenameLocalPlaylist(id),
-                    Message::StartDeleteLocalPlaylist(id),
+                    Message::Playlist(Playlist::StartRenameLocal(id)),
+                    Message::Playlist(Playlist::StartDeleteLocal(id)),
                 ),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
             .wrap()
             .vertical_spacing(8),
-        );
+        ));
     }
     let query = library.query.trim();
     let rows = library
@@ -191,7 +196,7 @@ pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Mes
                     } else {
                         "Убрать из плейлиста"
                     },
-                    Some(Message::RemoveFrom(id, entry.id)),
+                    Some(Message::Playlist(Playlist::RemoveFrom(id, entry.id))),
                 )
             });
             track_row(app, &entry.track, index, remove)
@@ -205,19 +210,12 @@ pub(in crate::view) fn view(app: &App, playlist: Option<i64>) -> Element<'_, Mes
         })))
         .into()
     } else {
-        col.push(
-            button(
-                row![
-                    icons::draw_sized(Icon::Play, c.on_accent, 16.),
-                    text("Слушать").size(14).color(c.on_accent),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 18])
-            .style(style::primary_button)
-            .on_press(Message::PlayList(page, None)),
-        )
+        col.push(gutter(
+            Control::Md
+                .with_icon("Слушать", Icon::Play, c.on_accent)
+                .style(style::primary_button)
+                .on_press(Message::PlayList(page, None)),
+        ))
         .push(track_list(page, iced::widget::column(rows).spacing(6)))
         .into()
     }
@@ -236,17 +234,13 @@ pub(in crate::view) fn queue_tracks(app: &App) -> Element<'_, Message> {
             .into_iter()
             .enumerate()
             .map(|(index, track)| track_row(app, track, index, None));
-        scrollable(column(rows).spacing(6).padding(iced::Padding {
-            right: style::SCROLL_GUTTER,
-            bottom: 20.,
-            ..Default::default()
-        }))
-        .direction(style::vertical_scrollbar())
-        .style(style::scroll_style)
-        .on_scroll(|viewport| {
-            Message::PlayerQueueScroll(viewport.absolute_offset().y, viewport.bounds().height)
-        })
-        .height(Fill)
-        .into()
+        scrollable(column(rows).spacing(6).padding(style::scroll_padding()))
+            .direction(style::vertical_scrollbar())
+            .style(style::scroll_style)
+            .on_scroll(|viewport| {
+                Message::PlayerQueueScroll(viewport.absolute_offset().y, viewport.bounds().height)
+            })
+            .height(Fill)
+            .into()
     }
 }

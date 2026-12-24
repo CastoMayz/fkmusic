@@ -1,4 +1,7 @@
-use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input};
+use crate::view::widgets::Control;
+use iced::widget::{
+    button, column, container, image, row, scrollable, space, text, toggler,
+};
 use iced::{Alignment, Border, Color, Element, Fill};
 
 use crate::{
@@ -15,11 +18,9 @@ use crate::{
     source::soundcloud,
     view::{
         icons::{self, Icon},
-        motion::{animate, switcher},
+        motion::{animate, dropdown, switcher, wave_tile},
         style,
-        widgets::{
-            avatar, default_source_switch, empty, heading, loading_box, platform_icon, small_icon,
-        },
+        widgets::{avatar, default_source_switch, empty, heading, loading_box},
     },
     youtube,
 };
@@ -73,7 +74,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         .padding(16)
         .style(style::sidebar_surface);
 
-    let (title, subtitle) = tab_header(settings.tab);
+    let (title, _) = tab_meta(settings.tab);
     let body = match settings.tab {
         SettingsTab::Playback => playback_tab(app),
         SettingsTab::Accounts => accounts_tab(app),
@@ -84,36 +85,45 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
     };
 
     let content = container(
-        scrollable(
-            column![
-                column![
-                    heading(title).size(26),
-                    text(subtitle).size(13).color(c.muted),
-                ]
-                .spacing(4),
-                body,
-            ]
-            .spacing(18)
-            .padding(iced::Padding {
-                top: 22.,
-                right: style::SCROLL_GUTTER,
-                bottom: 24.,
-                left: 24.,
-            }),
+        container(
+            scrollable(
+                column![heading(title).size(25), body]
+                    .spacing(18)
+                    .padding(iced::Padding {
+                        top: style::PAGE_INSET,
+                        right: style::SCROLL_GUTTER,
+                        bottom: style::PAGE_INSET,
+                        left: style::PAGE_INSET,
+                    }),
+            )
+            .id(crate::app::settings::scroll_id())
+            .direction(style::vertical_scrollbar())
+            .style(style::scroll_style)
+            .height(Fill),
         )
-        .direction(style::vertical_scrollbar())
-        .style(style::scroll_style)
-        .height(Fill),
+        .padding(iced::Padding {
+            right: style::STAGE_RIGHT_PAD,
+            ..Default::default()
+        })
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(style::stage_surface),
     )
     .padding(iced::Padding {
-        right: 6.,
-        ..Default::default()
+        top: 8.,
+        right: 8.,
+        bottom: 8.,
+        left: 0.,
     })
     .width(Fill)
-    .height(Fill)
-    .style(style::bg_surface);
+    .height(Fill);
 
-    row![sidebar, content].width(Fill).height(Fill).into()
+    container(row![sidebar, content].width(Fill).height(Fill))
+        .width(Fill)
+        .height(Fill)
+        .style(style::shell_surface)
+        .into()
 }
 
 fn tab_meta(tab: SettingsTab) -> (&'static str, Icon) {
@@ -127,33 +137,83 @@ fn tab_meta(tab: SettingsTab) -> (&'static str, Icon) {
     }
 }
 
-fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
-    match tab {
-        SettingsTab::Playback => (
-            "Воспроизведение",
-            "Вывод звука, перемотка и поведение плеера при запуске",
-        ),
-        SettingsTab::Accounts => (
-            "Аккаунты",
-            "Подключение ВК, YouTube Music и SoundCloud для доступа к медиатеке",
-        ),
-        SettingsTab::Appearance => (
-            "Оформление",
-            "Базовая тема, акцентный цвет, иконка приложения и эффекты",
-        ),
-        SettingsTab::System => (
-            "Система",
-            "Поведение окна, данные приложения и состояние зависимостей",
-        ),
-        SettingsTab::Experimental => (
-            "Экспериментальные",
-            "Агрегаторы общей волны fk и локальные правила фильтрации",
-        ),
-        SettingsTab::About => (
-            "О приложении",
-            "Версия fkmusic и шпаргалка по горячим клавишам",
-        ),
+fn device_picker(app: &App) -> Element<'_, Message> {
+    let c = style::colors(app);
+    let view = app.settings_view();
+    let cfg = view.settings;
+    let system = view
+        .audio_devices
+        .iter()
+        .find(|device| device.system_default);
+    let label = |name: String, default: bool, color| {
+        let mut lines = column![text(name).font(style::SANS).size(14).color(color)]
+            .spacing(2)
+            .width(Fill);
+        if default && let Some(device) = system {
+            lines = lines.push(
+                text(device.label.clone())
+                    .font(style::SANS)
+                    .size(12)
+                    .color(c.muted),
+            );
+        }
+        lines
+    };
+    let mut selected = None;
+    let mut options = column![].spacing(2);
+    for (id, name) in std::iter::once((None, "По умолчанию".to_owned())).chain(
+        view.audio_devices
+            .iter()
+            .map(|device| (Some(device.id.clone()), device.label.clone())),
+    ) {
+        let active = id == cfg.audio_device;
+        if active {
+            selected = Some(label(name.clone(), id.is_none(), c.paper));
+        }
+        let mut line = row![label(
+            name,
+            id.is_none(),
+            if active { c.accent_bright } else { c.paper }
+        )]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if active {
+            line = line.push(icons::draw_sized(Icon::Check, c.accent_bright, 15.));
+        }
+        options = options.push(
+            button(line)
+                .width(Fill)
+                .padding([9, 10])
+                .on_press(Message::Settings(SettingsAction::SetAudioDevice(id)))
+                .style(move |_, status| button::Style {
+                    background: match status {
+                        button::Status::Pressed => Some(c.surface_pressed.into()),
+                        button::Status::Hovered => Some(c.surface_hover.into()),
+                        _ if active => Some(c.accent_tint.into()),
+                        _ => None,
+                    },
+                    border: Border {
+                        radius: 6.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        );
     }
+    let field = selected.unwrap_or_else(|| {
+        let placeholder = if view.audio_devices_loading {
+            "Ищем устройства…"
+        } else {
+            "Устройство недоступно"
+        };
+        label(placeholder.into(), false, c.muted)
+    });
+    dropdown(
+        cfg.animations,
+        Message::Settings(SettingsAction::RefreshAudioDevices),
+        field,
+        options,
+    )
 }
 
 fn playback_tab(app: &App) -> Element<'_, Message> {
@@ -162,98 +222,74 @@ fn playback_tab(app: &App) -> Element<'_, Message> {
     let cfg = view.settings;
     let demo = app.service_status().vk_demo;
 
-    let mut device_list = column![].spacing(8);
-    device_list = device_list.push(device_option(
-        "По умолчанию (системное)",
-        None,
-        cfg.audio_device.is_none(),
-        c,
-    ));
-
-    if let Some(selected) = cfg.audio_device.as_deref()
-        && !view.audio_devices.iter().any(|name| name == selected)
-    {
-        device_list = device_list.push(device_option(
-            format!("{selected} (не подключено)"),
-            Some(selected.to_owned()),
-            true,
-            c,
-        ));
-    }
-
-    for device in view.audio_devices {
-        let active = cfg.audio_device.as_deref() == Some(device.as_str());
-        device_list = device_list.push(device_option(
-            device.clone(),
-            Some(device.clone()),
-            active,
-            c,
-        ));
-    }
-
     let devices_card = panel_card(
         column![
             row![
-                column![
-                    section_title("Устройство вывода звука"),
-                    text("Переключает звук сразу, без перезапуска плеера")
-                        .size(12)
-                        .color(c.muted),
-                ]
-                .spacing(3)
-                .width(Fill),
-                button(
-                    row![
-                        icons::draw_sized(Icon::Refresh, c.muted, 14.),
-                        text(if view.audio_devices_loading {
-                            "Обновляем…"
-                        } else {
-                            "Обновить"
-                        })
-                        .size(12)
-                        .color(c.paper),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 12])
-                .style(style::secondary_button)
-                .on_press_maybe(
-                    (!view.audio_devices_loading)
-                        .then_some(Message::Settings(SettingsAction::RefreshAudioDevices))
-                ),
+                icons::draw_sized(Icon::Volume, c.muted, 17.),
+                section_title("Вывод звука")
             ]
-            .spacing(12)
+            .spacing(9)
             .align_y(Alignment::Center),
-            device_list,
+            device_picker(app),
         ]
-        .spacing(14),
+        .spacing(12),
+    );
+
+    let timer = app.sleep_timer_remaining();
+    let countdown = match timer {
+        Some((_, remaining)) => {
+            let seconds = remaining.as_millis().div_ceil(1000);
+            format!("До остановки музыки {:02}:{:02}", seconds / 60, seconds % 60)
+        }
+        None => "Через сколько минут остановить музыку?".to_owned(),
+    };
+    let timer_card = panel_card(
+        column![
+            section_title("Таймер сна, мин"),
+            text(countdown).size(12).color(c.muted),
+            segmented_group(
+                [None, Some(15), Some(30), Some(45), Some(60)]
+                    .into_iter()
+                    .map(|minutes| {
+                        let selected = timer.map(|(preset, _)| preset) == minutes;
+                        (
+                            minutes.map_or_else(|| "Выкл".into(), |m| m.to_string()),
+                            selected,
+                            Some(Message::Settings(SettingsAction::SetSleepTimer(minutes))),
+                        )
+                    })
+                    .collect(),
+                cfg.animations,
+                c,
+            ),
+        ]
+        .spacing(10),
     );
 
     let behavior_card = panel_card(
         column![
-            section_title("Поведение плеера"),
+            section_title("Параметры плеера"),
             setting_row(
-                "Восстанавливать последний трек",
-                "При следующем запуске подставлять последний трек и позицию",
-                toggle_switch(cfg.restore_last_track, cfg.animations, c, |enabled| {
+                "Запоминать позицию",
+                "При запуске открыть последний трек на том же месте",
+                toggle_switch(cfg.restore_last_track, c, |enabled| {
                     Message::Settings(SettingsAction::SetRestoreLastTrack(enabled))
                 }),
                 c,
             ),
             divider(c),
             setting_row(
-                "Оптимизация треков",
-                "Заранее подгружать адрес и обложку предыдущего и следующего трека для быстрого переключения (больше трафика)",
-                toggle_switch(cfg.preload_adjacent_tracks, cfg.animations, c, |enabled| {
+                "Предзагрузка треков",
+                "Ускоряет переключение, но расходует больше трафика",
+                toggle_switch(cfg.preload_adjacent_tracks, c, |enabled| {
                     Message::Settings(SettingsAction::SetPreloadAdjacentTracks(enabled))
                 }),
                 c,
             ),
             divider(c),
             setting_row(
-                "Шаг перемотки клавишами ← / →",
-                "Длительность короткой перемотки с клавиатуры",
+                "Шаг перемотки",
+                "Клавиши ← и →",
                 segmented_group(
                     SEEK_STEP_OPTIONS
                         .into_iter()
@@ -271,52 +307,30 @@ fn playback_tab(app: &App) -> Element<'_, Message> {
                 c,
             ),
             divider(c),
-            setting_row(
-                "Источник по умолчанию",
-                "Какой источник открывать в новых разделах, пока выбор ещё не запомнен",
-                default_source_switch(cfg.default_source, cfg.animations, demo, c, |source| {
+            iced::widget::responsive(move |size| {
+                let switch = default_source_switch(cfg.default_source, cfg.animations, demo, c, |source| {
                     Message::Settings(SettingsAction::SetDefaultSource(source))
-                }),
-                c,
-            ),
+                });
+                let title = "Источник по умолчанию";
+                if size.width < 400. {
+                    column![text(title).size(14).font(style::STRONG).color(c.paper), switch]
+                        .spacing(8)
+                        .into()
+                } else {
+                    setting_row(title, "Для новых разделов", switch, c)
+                }
+            }).height(iced::Shrink),
         ]
         .spacing(14),
     );
 
-    column![devices_card, behavior_card].spacing(16).into()
-}
-
-fn device_option<'a>(
-    label: impl Into<String>,
-    value: Option<String>,
-    active: bool,
-    c: style::Palette,
-) -> Element<'a, Message> {
-    let label = label.into();
-    button(
-        row![
-            text(label)
-                .size(13)
-                .font(if active { style::STRONG } else { style::SANS })
-                .color(c.paper)
-                .width(Fill),
-            active.then(|| icons::draw_sized(Icon::Check, c.accent_bright, 15.)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .width(Fill)
-    .padding([10, 12])
-    .style(style::choice_card(active))
-    .on_press(Message::Settings(SettingsAction::SetAudioDevice(value)))
-    .into()
+    column![devices_card, timer_card, behavior_card].spacing(16).into()
 }
 
 fn accounts_tab(app: &App) -> Element<'_, Message> {
     let c = style::colors(app);
     let services = app.service_status();
     let accounts = app.accounts_view();
-    let playback = app.playback_view();
 
     let vk = if services.vk_demo {
         empty("Демо")
@@ -330,16 +344,16 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
             .map_or_else(|| "Аккаунт ВК".into(), |id| format!("id{id}"));
         let mut section = column![
             account_identity(app, accounts.vk_profile, fallback),
-            button("Отключить ВК")
-                .padding([8, 16])
+            Control::Md
+                .action("Отключить ВК")
                 .style(style::secondary_button)
                 .on_press(Message::Disconnect)
         ]
         .spacing(12);
         if let Some(error) = accounts.vk_error {
             section = section.push(text(error).size(13).color(c.error)).push(
-                button("Обновить профиль")
-                    .padding([8, 16])
+                Control::Md
+                    .action("Обновить профиль")
                     .style(style::primary_button)
                     .on_press(Message::Accounts(Account::ReloadVk)),
             );
@@ -358,16 +372,16 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
             .push(
                 row![
                     youtube::BROWSER_LOGIN_AVAILABLE.then(|| {
-                        button("Сменить аккаунт")
-                            .padding([8, 16])
+                        Control::Md
+                            .action("Сменить аккаунт")
                             .style(style::secondary_button)
                             .on_press_maybe(
                                 (!accounts.youtube_busy)
                                     .then_some(Message::Accounts(Account::YouTubeBrowser)),
                             )
                     }),
-                    button("Отключить YouTube Music")
-                        .padding([8, 16])
+                    Control::Md
+                        .action("Отключить YouTube Music")
                         .style(style::secondary_button)
                         .on_press_maybe(
                             (!accounts.youtube_busy)
@@ -380,8 +394,8 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
         yt = yt.push(loading_box("Подключаем YouTube Music…"));
     } else if youtube::BROWSER_LOGIN_AVAILABLE {
         yt = yt.push(
-            button("Войти через Google")
-                .padding([10, 18])
+            Control::Lg
+                .action("Войти через Google")
                 .style(style::primary_button)
                 .on_press(Message::Accounts(Account::YouTubeBrowser)),
         );
@@ -396,12 +410,12 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
             )
             .push(
                 row![
-                    button("Инструкция")
-                        .padding([8, 14])
+                    Control::Md
+                        .action("Инструкция")
                         .style(style::secondary_button)
                         .on_press(Message::Accounts(Account::YouTubeGuide)),
-                    button("Импортировать из буфера")
-                        .padding([8, 14])
+                    Control::Md
+                        .action("Импортировать из буфера")
                         .style(style::secondary_button)
                         .on_press(Message::Accounts(Account::YouTubeClipboard))
                 ]
@@ -416,8 +430,8 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
     }
     if accounts.youtube_forget_failed && !accounts.youtube_busy {
         yt = yt.push(
-            button("Повторить удаление входа")
-                .padding([8, 16])
+            Control::Md
+                .action("Повторить удаление входа")
                 .style(style::secondary_button)
                 .on_press(Message::Accounts(Account::YouTubeDisconnect)),
         );
@@ -426,20 +440,12 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
     let mut vk_section = column![section_title("ВК"), vk].spacing(12);
     if accounts.forget_failed && !accounts.forgetting_session {
         vk_section = vk_section.push(
-            button("Повторить удаление входа")
-                .padding([8, 16])
+            Control::Md
+                .action("Повторить удаление входа")
                 .style(style::secondary_button)
                 .on_press(Message::Disconnect),
         );
     }
-    if (accounts.auth_in_progress || !services.vk_online) && !playback.status.is_empty() {
-        vk_section = vk_section.push(text(playback.status).size(13).color(if playback.error {
-            c.error
-        } else {
-            c.muted
-        }));
-    }
-
     let mut sc = column![].spacing(12);
     if services.vk_demo {
         sc = sc.push(empty("Демо"));
@@ -449,16 +455,16 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
             .push(
                 row![
                     soundcloud::BROWSER_LOGIN_AVAILABLE.then(|| {
-                        button("Сменить аккаунт")
-                            .padding([8, 16])
+                        Control::Md
+                            .action("Сменить аккаунт")
                             .style(style::secondary_button)
                             .on_press_maybe(
                                 (!accounts.soundcloud_busy)
                                     .then_some(Message::Accounts(Account::SoundCloudBrowser)),
                             )
                     }),
-                    button("Отключить SoundCloud")
-                        .padding([8, 16])
+                    Control::Md
+                        .action("Отключить SoundCloud")
                         .style(style::secondary_button)
                         .on_press_maybe(
                             (!accounts.soundcloud_busy)
@@ -472,25 +478,30 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
     } else {
         if soundcloud::BROWSER_LOGIN_AVAILABLE {
             sc = sc.push(
-                button("Войти в SoundCloud")
-                    .padding([10, 18])
+                Control::Lg
+                    .action("Войти в SoundCloud")
                     .style(style::primary_button)
                     .on_press(Message::Accounts(Account::SoundCloudBrowser)),
             );
         }
         sc = sc
             .push(
-                text(if soundcloud::BROWSER_LOGIN_AVAILABLE {
-                    "Или вставь скопированный cookie oauth_token / заголовок Authorization из браузера."
-                } else {
-                    "Скопируй cookie oauth_token или заголовок Authorization из браузера SoundCloud."
-                })
-                .size(12)
-                .color(c.muted),
+                text("Как подключить SoundCloud через браузер")
+                    .size(14)
+                    .font(style::STRONG),
             )
             .push(
-                button("Импортировать токен из буфера")
-                    .padding([8, 14])
+                text("1. Войди в свой аккаунт на soundcloud.com в Chrome.\n2. Открой инструменты разработчика (F12 или ⌥⌘I на Mac).\n3. На вкладке Application открой Cookies → https://soundcloud.com.\n4. Скопируй значение oauth_token из столбца Value и нажми кнопку ниже.")
+                    .size(13)
+                    .color(c.muted),
+            )
+            .push(
+                text("Токен даёт доступ к аккаунту. Никому его не отправляй и очисти буфер после входа.")
+                    .size(12)
+                    .color(c.muted),
+            )
+            .push(
+                Control::Md.action("Импортировать токен из буфера")
                     .style(if soundcloud::BROWSER_LOGIN_AVAILABLE {
                         style::secondary_button
                     } else {
@@ -507,8 +518,8 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
     }
     if accounts.soundcloud_forget_failed && !accounts.soundcloud_busy {
         sc = sc.push(
-            button("Повторить удаление входа")
-                .padding([8, 16])
+            Control::Md
+                .action("Повторить удаление входа")
                 .style(style::secondary_button)
                 .on_press(Message::Accounts(Account::SoundCloudDisconnect)),
         );
@@ -685,7 +696,7 @@ fn appearance_tab(app: &App) -> Element<'_, Message> {
             setting_row(
                 "Динамический фон от обложки",
                 "Подсвечивать полноэкранный плеер и «fk волну» цветами текущего трека",
-                toggle_switch(cfg.ambient_backdrop, cfg.animations, c, |enabled| {
+                toggle_switch(cfg.ambient_backdrop, c, |enabled| {
                     Message::Settings(SettingsAction::SetAmbientBackdrop(enabled))
                 }),
                 c,
@@ -694,7 +705,7 @@ fn appearance_tab(app: &App) -> Element<'_, Message> {
             setting_row(
                 "Плавные анимации",
                 "Переходы между экранами, смена трека и движение фона",
-                toggle_switch(cfg.animations, cfg.animations, c, |enabled| {
+                toggle_switch(cfg.animations, c, |enabled| {
                     Message::Settings(SettingsAction::SetAnimations(enabled))
                 }),
                 c,
@@ -757,13 +768,16 @@ fn system_tab(app: &App) -> Element<'_, Message> {
         section_title("Данные и кэш"),
         row![
             column![
-                text("Папка данных").size(14).font(style::STRONG).color(c.paper),
+                text("Папка данных")
+                    .size(14)
+                    .font(style::STRONG)
+                    .color(c.paper),
                 text(data_path).size(12).font(style::MONO).color(c.muted),
             ]
             .spacing(3)
             .width(Fill),
-            button("Открыть папку")
-                .padding([8, 14])
+            Control::Md
+                .action("Открыть папку")
                 .style(style::secondary_button)
                 .on_press(Message::Settings(SettingsAction::OpenDataDir)),
         ]
@@ -782,8 +796,8 @@ fn system_tab(app: &App) -> Element<'_, Message> {
             ]
             .spacing(3)
             .width(Fill),
-            button("Очистить кэш")
-                .padding([8, 14])
+            Control::Md
+                .action("Очистить кэш")
                 .style(style::secondary_button)
                 .on_press_maybe(
                     (view.artwork_cached > 0)
@@ -838,17 +852,17 @@ fn system_tab(app: &App) -> Element<'_, Message> {
                 ]
                 .spacing(3)
                 .width(Fill),
-                button(if view.checking_environment {
-                    "Проверяем…"
-                } else {
-                    "Проверить"
-                })
-                .padding([7, 14])
-                .style(style::secondary_button)
-                .on_press_maybe(
-                    (!view.checking_environment)
-                        .then_some(Message::Settings(SettingsAction::CheckEnvironment))
-                ),
+                Control::Sm
+                    .action(if view.checking_environment {
+                        "Проверяем…"
+                    } else {
+                        "Проверить"
+                    })
+                    .style(style::secondary_button)
+                    .on_press_maybe(
+                        (!view.checking_environment)
+                            .then_some(Message::Settings(SettingsAction::CheckEnvironment))
+                    ),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -899,169 +913,27 @@ fn experimental_tab(app: &App) -> Element<'_, Message> {
     let view = app.settings_view();
     let cfg = view.settings;
 
-    let count_badge = container(
-        text(format!(
-            "{} из {}",
-            cfg.fk_wave_platforms.len(),
-            Platform::ALL.len()
-        ))
-        .size(11)
-        .font(style::MONO)
-        .color(c.accent_bright),
-    )
-    .padding([3, 8])
-    .style(|theme| {
-        let c = style::of(theme);
-        style::pill_badge(c.accent_tint, c.accent_ring)
-    });
-
-    let mut wave_rows = column![
-        row![
-            column![
-                section_title("Агрегаторы волны fk"),
-                text("Выбери площадки для общей волны. Минимум 2 должны оставаться активными.")
-                    .size(12)
-                    .color(c.muted),
-            ]
-            .spacing(3)
-            .width(Fill),
-            count_badge,
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(12);
-
-    for platform in Platform::ALL {
-        let enabled = cfg.fk_wave_has(platform);
-        let can_disable = cfg.can_toggle_fk_wave_platform(platform);
-        let subtitle = if enabled && !can_disable {
-            "Активна · минимум 2 площадки"
-        } else if enabled {
-            "Участвует в подборке fk"
-        } else {
-            "Исключена из волны fk"
-        };
-        let control = segmented_group(
-            vec![
-                (
-                    "Вкл".into(),
-                    enabled,
-                    (!enabled).then_some(Message::Settings(
-                        SettingsAction::ToggleFkWavePlatform(platform),
-                    )),
-                ),
-                (
-                    "Выкл".into(),
-                    !enabled,
-                    (enabled && can_disable).then_some(Message::Settings(
-                        SettingsAction::ToggleFkWavePlatform(platform),
-                    )),
-                ),
-            ],
+    let platforms = row(Platform::ALL.into_iter().map(|platform| {
+        wave_tile(
+            platform,
+            cfg.fk_wave_has(platform),
+            cfg.can_toggle_fk_wave_platform(platform),
             cfg.animations,
-            c,
-        );
-        wave_rows = wave_rows.push(divider(c));
-        wave_rows = wave_rows.push(
-            row![
-                icons::draw_sized(
-                    platform_icon(platform),
-                    if enabled { c.accent_bright } else { c.muted },
-                    16.,
-                ),
-                column![
-                    text(platform.label())
-                        .size(14)
-                        .font(style::STRONG)
-                        .color(c.paper),
-                    text(subtitle).size(12).color(c.muted),
-                ]
-                .spacing(2)
-                .width(Fill),
-                control,
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        );
-    }
+            Message::Settings(SettingsAction::ToggleFkWavePlatform(platform)),
+        )
+    }))
+    .spacing(12);
+    let mut wave_rows = column![section_title("Волна fk"), platforms].spacing(14);
 
     if let Some((notice, is_error)) = view.notice {
-        wave_rows = wave_rows.push(
-            text(notice)
-                .size(12)
-                .color(if is_error { c.error } else { c.connected }),
-        );
+        wave_rows = wave_rows.push(text(notice).size(12).color(if is_error {
+            c.error
+        } else {
+            c.connected
+        }));
     }
 
-    let mut dislike_col = column![
-        row![
-            column![
-                section_title("Дизлайки и SoundCloud"),
-                text("ВК и YouTube Music отправляют дизлайк на площадку. Для SoundCloud (где нет API дизлайков) работает локальный фильтр: скрытие треков, штраф весу и скрытие исполнителя в волне после 2 дизлайков.")
-                    .size(12)
-                    .color(c.muted),
-            ]
-            .spacing(3)
-            .width(Fill),
-            button("Очистить")
-                .padding([7, 12])
-                .style(style::secondary_button)
-                .on_press_maybe(
-                    (!view.disliked_tracks.is_empty())
-                        .then_some(Message::Settings(SettingsAction::ClearDislikedTracks))
-                ),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(12);
-
-    if view.disliked_tracks.is_empty() {
-        dislike_col = dislike_col.push(
-            text("Пока нет скрытых треков.")
-                .size(13)
-                .color(c.muted),
-        );
-    } else {
-        dislike_col = dislike_col.push(
-            text(format!("Скрыто треков: {}", view.disliked_tracks.len()))
-                .size(12)
-                .font(style::STRONG)
-                .color(c.muted),
-        );
-        for entry in view.disliked_tracks.iter().take(40) {
-            dislike_col = dislike_col.push(divider(c));
-            dislike_col = dislike_col.push(
-                row![
-                    icons::draw_sized(platform_icon(entry.track.platform()), c.muted, 14.),
-                    column![
-                        text(&entry.track.title)
-                            .size(13)
-                            .font(style::STRONG)
-                            .color(c.paper),
-                        text(&entry.track.artist).size(12).color(c.muted),
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    small_icon(
-                        Icon::Close,
-                        c.muted,
-                        "Убрать из дизлайков",
-                        Some(Message::Settings(SettingsAction::RemoveDislikedTrack(
-                            entry.track_key.clone(),
-                        ))),
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            );
-        }
-    }
-
-    column![panel_card(wave_rows), panel_card(dislike_col)]
-        .spacing(16)
-        .into()
+    panel_card(wave_rows)
 }
 
 fn about_tab(app: &App) -> Element<'_, Message> {
@@ -1176,7 +1048,7 @@ fn panel_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Messa
     container(content)
         .style(style::panel)
         .width(Fill)
-        .padding(18)
+        .padding(style::PANEL_PADDING)
         .into()
 }
 
@@ -1212,18 +1084,28 @@ fn setting_row<'a>(
 
 fn toggle_switch<'a>(
     enabled: bool,
-    animated: bool,
     c: style::Palette,
     on_change: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
-    segmented_group(
-        vec![
-            ("Вкл".into(), enabled, Some(on_change(true))),
-            ("Выкл".into(), !enabled, Some(on_change(false))),
-        ],
-        animated,
-        c,
-    )
+    toggler(enabled)
+        .size(22)
+        .width(iced::Shrink)
+        .on_toggle(on_change)
+        .style(move |theme, status| {
+            let hovered = matches!(status, toggler::Status::Hovered { .. });
+            let track = match (enabled, hovered) {
+                (true, true) => c.primary_hover,
+                (true, false) => c.primary,
+                (false, true) => c.dim,
+                (false, false) => c.border_strong,
+            };
+            toggler::Style {
+                background: track.into(),
+                foreground: if enabled { c.on_accent } else { c.paper }.into(),
+                ..toggler::default(theme, status)
+            }
+        })
+        .into()
 }
 
 fn segmented_group<'a>(
@@ -1317,8 +1199,8 @@ pub(in crate::view) fn youtube_login_prompt(app: &App) -> Element<'_, Message> {
                 .unwrap_or("Войди в YouTube Music, чтобы открыть этот раздел.")
         ),
         row![
-            button(label)
-                .padding([8, 16])
+            Control::Md
+                .action(label)
                 .style(style::primary_button)
                 .on_press(Message::Accounts(action)),
             accounts.youtube_restore_failed.then(youtube_retry_button),
@@ -1346,8 +1228,8 @@ pub(in crate::view) fn soundcloud_login_prompt(app: &App) -> Element<'_, Message
                 .unwrap_or("Войди в SoundCloud, чтобы открыть этот раздел.")
         ),
         row![
-            button(label)
-                .padding([8, 16])
+            Control::Md
+                .action(label)
                 .style(style::primary_button)
                 .on_press(Message::Accounts(action)),
             accounts
@@ -1367,13 +1249,13 @@ pub(in crate::view) fn vk_catalogue_login(app: &App) -> Element<'_, Message> {
         return loading_box("Восстанавливаем вход в ВК…");
     }
     let action = if services.vk_online {
-        button("Выйти из аккаунта")
-            .padding([9, 18])
+        Control::Md
+            .action("Выйти из аккаунта")
             .style(style::secondary_button)
             .on_press(Message::Disconnect)
     } else {
-        button("Перейти ко входу")
-            .padding([9, 18])
+        Control::Md
+            .action("Перейти ко входу")
             .style(style::primary_button)
             .on_press(Message::Accounts(Account::Open))
     };
@@ -1386,15 +1268,15 @@ pub(in crate::view) fn vk_catalogue_login(app: &App) -> Element<'_, Message> {
 }
 
 fn youtube_retry_button<'a>() -> iced::widget::Button<'a, Message> {
-    button("Повторить проверку")
-        .padding([8, 16])
+    Control::Md
+        .action("Повторить проверку")
         .style(style::secondary_button)
         .on_press(Message::Accounts(Account::RetryYouTubeRestore))
 }
 
 fn soundcloud_retry_button<'a>() -> iced::widget::Button<'a, Message> {
-    button("Повторить проверку")
-        .padding([8, 16])
+    Control::Md
+        .action("Повторить проверку")
         .style(style::secondary_button)
         .on_press(Message::Accounts(Account::RetrySoundCloudRestore))
 }
@@ -1443,10 +1325,14 @@ fn vk_login(app: &App) -> Element<'_, Message> {
                 .as_secs()
         });
         let mut fields = column![
-            text("Вход в ВК по QR").size(21).color(c.paper),
-            text("Отсканируй код в приложении ВК и подтверди вход")
-                .size(14)
-                .color(c.muted),
+            heading("Вход в ВК по QR").size(15).color(c.paper),
+            text(
+                accounts
+                    .vk_auth_status
+                    .unwrap_or("Отсканируй код в приложении ВК и подтверди вход")
+            )
+            .size(14)
+            .color(c.muted),
             container(iced::widget::qr_code(code).cell_size(4).style(|_| {
                 iced::widget::qr_code::Style {
                     cell: Color::BLACK,
@@ -1471,13 +1357,12 @@ fn vk_login(app: &App) -> Element<'_, Message> {
         if let Some(prompt) = accounts.challenge {
             fields = fields.push(text(prompt).size(14)).push(
                 row![
-                    text_input("Код с телефона", accounts.answer)
+                    Control::Md
+                        .input("Код с телефона", accounts.answer)
                         .on_input(Message::Answer)
-                        .on_submit(Message::SubmitAnswer)
-                        .style(style::input_style)
-                        .padding(10),
-                    button("Подтвердить")
-                        .padding([10, 16])
+                        .on_submit(Message::SubmitAnswer),
+                    Control::Md
+                        .action("Подтвердить")
                         .style(style::primary_button)
                         .on_press_maybe(
                             (!accounts.answer.trim().is_empty()).then_some(Message::SubmitAnswer)
@@ -1488,12 +1373,12 @@ fn vk_login(app: &App) -> Element<'_, Message> {
         }
         fields.push(
             row![
-                button("Обновить QR")
-                    .padding([9, 16])
+                Control::Md
+                    .action("Обновить QR")
                     .style(style::primary_button)
                     .on_press(Message::ConnectQr),
-                button("Отменить")
-                    .padding([9, 16])
+                Control::Md
+                    .action("Отменить")
                     .style(style::secondary_button)
                     .on_press(Message::CancelAuth)
             ]
@@ -1501,21 +1386,20 @@ fn vk_login(app: &App) -> Element<'_, Message> {
         )
     } else if let Some(prompt) = accounts.challenge {
         column![
-            text(prompt).size(19).color(c.paper),
-            text_input("Код ВК", accounts.answer)
+            text(prompt).size(15).font(style::STRONG).color(c.paper),
+            Control::Md
+                .input("Код ВК", accounts.answer)
                 .on_input(Message::Answer)
-                .on_submit(Message::SubmitAnswer)
-                .style(style::input_style)
-                .padding(10),
+                .on_submit(Message::SubmitAnswer),
             row![
-                button("Подтвердить")
-                    .padding([9, 16])
+                Control::Md
+                    .action("Подтвердить")
                     .style(style::primary_button)
                     .on_press_maybe(
                         (!accounts.answer.trim().is_empty()).then_some(Message::SubmitAnswer)
                     ),
-                button("Отменить")
-                    .padding([9, 16])
+                Control::Md
+                    .action("Отменить")
                     .style(style::secondary_button)
                     .on_press(Message::CancelAuth)
             ]
@@ -1525,19 +1409,21 @@ fn vk_login(app: &App) -> Element<'_, Message> {
         column![
             row![
                 animate::pulse_dots(c.accent),
-                text("Вход в ВК…").size(18).color(c.paper),
+                text(accounts.vk_auth_status.unwrap_or("Вход в ВК…"))
+                    .size(14)
+                    .color(c.paper),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            button("Отменить")
-                .padding([8, 16])
+            Control::Md
+                .action("Отменить")
                 .style(style::secondary_button)
                 .on_press(Message::CancelAuth)
         ]
     } else {
         let mut logged_out = column![
             text("Войди в ВК, чтобы слушать музыку")
-                .size(18)
+                .size(14)
                 .color(c.paper),
         ];
         if let Some(error) = accounts.vk_error {
@@ -1545,33 +1431,27 @@ fn vk_login(app: &App) -> Element<'_, Message> {
         }
         logged_out
             .push(
-                button("Войти по QR")
+                Control::Lg
+                    .action("Войти по QR")
                     .style(style::primary_button)
-                    .on_press(Message::ConnectQr)
-                    .padding([10, 22]),
+                    .on_press(Message::ConnectQr),
+            )
+            .push(text("Или войди по логину и паролю").size(13).color(c.muted))
+            .push(
+                Control::Md
+                    .input("Телефон или логин", accounts.username)
+                    .on_input(Message::User),
             )
             .push(
-                text("Или войди по логину и паролю")
-                    .size(13)
-                    .color(c.muted),
-            )
-            .push(
-                text_input("Телефон или логин", accounts.username)
-                    .on_input(Message::User)
-                    .style(style::input_style)
-                    .padding(10),
-            )
-            .push(
-                text_input("Пароль ВК", accounts.password)
+                Control::Md
+                    .input("Пароль ВК", accounts.password)
                     .secure(true)
                     .on_input(Message::Password)
-                    .on_submit(Message::Connect)
-                    .style(style::input_style)
-                    .padding(10),
+                    .on_submit(Message::Connect),
             )
             .push(
-                button("Войти в ВК")
-                    .padding([9, 18])
+                Control::Md
+                    .action("Войти в ВК")
                     .style(style::secondary_button)
                     .on_press(Message::Connect),
             )

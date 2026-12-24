@@ -1,4 +1,4 @@
-"""One JSON request on stdin, one response on stdout."""
+"""JSON lines bridge. Only guest stream lookups may share a process."""
 import json
 import re
 import sys
@@ -295,11 +295,11 @@ def lyrics(api, video_id):
 
 
 def direct_stream(video_id, visitor):
-    from requests import Session, RequestException
-    from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
-
     if not VIDEO_ID.fullmatch(video_id):
         raise BridgeError("Некорректный ID трека YouTube Music.")
+
+    from requests import Session, RequestException
+    from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
 
     # Use the guest client profile maintained by the pinned yt-dlp release.
     # This request goes straight to the player API, without running the extractor.
@@ -338,8 +338,10 @@ def direct_stream(video_id, visitor):
         except (RequestException, ValueError):
             return {"visitor": new_visitor, "urls": []}
 
-    if player.get("playabilityStatus", {}).get("status") != "OK":
-        return {"visitor": new_visitor, "urls": []}
+    status = player.get("playabilityStatus", {})
+    if status.get("status") != "OK":
+        needs_login = status.get("status") == "LOGIN_REQUIRED" and "not a bot" in status.get("reason", "").lower()
+        return {"visitor": new_visitor, "urls": [], "needs_login": needs_login}
     formats = player.get("streamingData", {}).get("adaptiveFormats", [])
     for itag in (251, 140):
         matches = [
@@ -371,16 +373,34 @@ def stream_forbidden(downloader, stream_format):
     return False
 
 
-def stream(video_id):
-    from yt_dlp import YoutubeDL
-    from yt_dlp.globals import plugin_dirs
+def add_youtube_session(jar, cookie_header):
+    from http.cookiejar import Cookie
 
+    # Scope the in-memory session to HTTPS on YouTube, never to media CDNs.
+    for entry in cookie_header.split(";"):
+        name, sep, value = entry.strip().partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or any(c in value for c in "\r\n\x00"):
+            continue
+        jar.set_cookie(Cookie(
+            version=0, name=name, value=value, port=None, port_specified=False,
+            domain=".youtube.com", domain_specified=True, domain_initial_dot=True,
+            path="/", path_specified=True, secure=True, expires=None, discard=True,
+            comment=None, comment_url=None, rest={},
+        ))
+
+
+def stream(video_id, cookie_header=None):
     if not VIDEO_ID.fullmatch(video_id):
         raise BridgeError("Некорректный ID трека YouTube Music.")
+
+    from yt_dlp import YoutubeDL
+    from yt_dlp.utils import DownloadError
+    from yt_dlp.globals import plugin_dirs
 
     plugin_dirs.value = []
     with YoutubeDL({
         "quiet": True,
+        "cachedir": False if cookie_header else None,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
@@ -391,7 +411,16 @@ def stream(video_id):
         # Only direct audio streams can enter the playback queue.
         "extractor_args": {"youtube": {"skip": ["hls", "dash", "translated_subs"]}},
     }) as downloader:
-        info = downloader.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        if cookie_header:
+            add_youtube_session(downloader.cookiejar, cookie_header)
+        try:
+            info = downloader.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        except DownloadError as error:
+            if "not a bot" in str(error).lower():
+                if cookie_header:
+                    raise BridgeError("YouTube не подтвердил доступ к воспроизведению.") from None
+                raise BridgeError("YOUTUBE_GUEST_LOGIN_REQUIRED") from None
+            raise
         resolved_at = time.monotonic()
         formats = [
             item for item in reversed(info["formats"])
@@ -575,6 +604,8 @@ def dispatch(request):
         return {"headers": headers, "profile": account(create_client(headers))}
     if action == "resolve":
         return stream(request["id"])
+    if action == "resolve_account":
+        return stream(request["id"], request["cookie"])
     if action == "resolve_direct":
         return direct_stream(request["id"], request.get("visitor"))
     headers = request.get("headers")
@@ -694,11 +725,13 @@ def dispatch(request):
     raise BridgeError("Неизвестный запрос к YouTube Music.")
 
 
-def main():
+def respond(line, streams_only=False):
     action = None
     try:
-        request = json.loads(sys.stdin.readline())
+        request = json.loads(line)
         action = request["action"]
+        if streams_only and action not in ("resolve", "resolve_direct"):
+            raise BridgeError("Этот запрос недоступен при получении аудиопотока.")
         result = {"data": dispatch(request)}
     except ImportError:
         result = {"error": "Установи зависимости YouTube Music по README."}
@@ -706,14 +739,22 @@ def main():
         result = {"error": str(error)}
     except Exception:
         # Third-party errors sometimes include headers and signed stream URLs.
-        if action == "resolve":
+        if action in ("resolve", "resolve_account"):
             message = "YouTube не отдал аудиопоток. Проверь доступ к YouTube и версию yt-dlp."
         elif action == "profile":
             message = "Не удалось проверить вход в YouTube Music. Повтори проверку или войди через Google."
         else:
             message = "YouTube Music не ответил на запрос. Проверь сеть или переподключи аккаунт."
         result = {"error": message}
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+
+
+def main():
+    if sys.argv[1:] == ["--streams"]:
+        for line in sys.stdin:
+            respond(line, streams_only=True)
+    else:
+        respond(sys.stdin.readline())
 
 
 if __name__ == "__main__":

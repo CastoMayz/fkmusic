@@ -18,7 +18,6 @@ const INSET: f32 = 16.;
 const SCROLL_GUTTER: f32 = 17.;
 const ROW_GAP: f32 = 4.;
 const FOLLOW_DURATION: Duration = Duration::from_millis(280);
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_TRAVEL: f32 = 136.;
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
@@ -317,7 +316,7 @@ impl Widget<Message, Theme, Renderer> for TimedLyrics<'_> {
         let size = bounds.size();
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             if state.animate(*now) {
-                shell.request_redraw_at(*now + FRAME_INTERVAL);
+                shell.request_redraw();
             }
             return;
         }

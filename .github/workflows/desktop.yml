@@ -18,10 +18,28 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libasound2-dev libsqlite3-dev
+          sudo apt-get install -y ffmpeg libasound2-dev libsqlite3-dev libasound2-plugins pulseaudio pulseaudio-utils
           rustup toolchain install 1.95.0 --profile minimal
+      - name: Check Rust architecture
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: |
+          archive="$RUNNER_TEMP/deslop-please.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-x86_64-unknown-linux-musl-v0.2.0.tar.gz \
+            --output "$archive"
+          echo "af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" deslop-please
+          "$RUNNER_TEMP/deslop-please" --lang rust --allow .github/deslop.allow
       - name: Test
-        run: cargo +1.95.0 test --locked -- --include-ignored
+        run: cargo +1.95.0 test --locked -- --include-ignored --skip audio::pulse::silent_output_route
+      - name: Test desktop audio routing
+        env:
+          FKMUSIC_TEST_SINK: fkmusic_ci
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name="$FKMUSIC_TEST_SINK"
+          cargo +1.95.0 test --locked -- --ignored --exact audio::pulse::silent_output_route
       - name: Build
         run: cargo +1.95.0 build --locked --release
 

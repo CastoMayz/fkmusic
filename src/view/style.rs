@@ -25,8 +25,11 @@ pub const MONO: Font = Font::MONOSPACE;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub shell: Color,
     pub bg: Color,
     pub sidebar: Color,
+    pub dock: Color,
+    pub glass: Color,
     pub panel: Color,
     pub panel_elevated: Color,
     pub surface_hover: Color,
@@ -272,8 +275,11 @@ pub fn palette(base: ThemeBase, accent_color: AccentColor) -> Palette {
 
     match base {
         ThemeBase::Dark => Palette {
-            bg: Color::from_rgb(0.043, 0.040, 0.050),
-            sidebar: Color::from_rgb(0.062, 0.057, 0.070),
+            shell: Color::from_rgb(0.029, 0.027, 0.035),
+            bg: Color::from_rgb(0.047, 0.044, 0.055),
+            sidebar: Color::from_rgb(0.029, 0.027, 0.035),
+            dock: Color::from_rgb(0.088, 0.082, 0.104),
+            glass: Color::from_rgba(0.075, 0.070, 0.090, 0.74),
             panel: Color::from_rgb(0.082, 0.076, 0.094),
             panel_elevated: Color::from_rgb(0.106, 0.098, 0.120),
             surface_hover: Color::from_rgb(0.130, 0.120, 0.148),
@@ -302,8 +308,11 @@ pub fn palette(base: ThemeBase, accent_color: AccentColor) -> Palette {
             is_light: false,
         },
         ThemeBase::Oled => Palette {
+            shell: Color::BLACK,
             bg: Color::BLACK,
-            sidebar: Color::from_rgb(0.028, 0.028, 0.034),
+            sidebar: Color::BLACK,
+            dock: Color::from_rgb(0.058, 0.058, 0.068),
+            glass: Color::from_rgba(0.045, 0.045, 0.055, 0.78),
             panel: Color::from_rgb(0.052, 0.052, 0.060),
             panel_elevated: Color::from_rgb(0.082, 0.082, 0.094),
             surface_hover: Color::from_rgb(0.112, 0.112, 0.128),
@@ -332,8 +341,11 @@ pub fn palette(base: ThemeBase, accent_color: AccentColor) -> Palette {
             is_light: false,
         },
         ThemeBase::Light => Palette {
-            bg: Color::from_rgb(0.960, 0.956, 0.972),
-            sidebar: Color::from_rgb(0.928, 0.922, 0.946),
+            shell: Color::from_rgb(0.916, 0.910, 0.936),
+            bg: Color::from_rgb(0.972, 0.970, 0.982),
+            sidebar: Color::from_rgb(0.916, 0.910, 0.936),
+            dock: Color::WHITE,
+            glass: Color::from_rgba(1.0, 1.0, 1.0, 0.82),
             panel: Color::from_rgb(0.996, 0.995, 1.0),
             panel_elevated: Color::from_rgb(0.942, 0.936, 0.958),
             surface_hover: Color::from_rgb(0.902, 0.894, 0.926),
@@ -435,8 +447,52 @@ fn parse_theme_name(name: &str) -> (ThemeBase, AccentColor) {
     (base, accent)
 }
 
-pub fn bg_surface(theme: &Theme) -> container::Style {
-    container::Style::default().background(of(theme).bg)
+pub const SHELL_GAP: f32 = 10.;
+pub const SHELL_SIDE: f32 = 12.;
+pub const DOCK_GAP: f32 = 8.;
+pub const PAGE_INSET: f32 = 24.;
+pub const STAGE_RIGHT_PAD: f32 = 4.;
+pub const PANEL_PADDING: f32 = 18.;
+pub const CARD_PADDING: f32 = 12.;
+pub const HERO_RADIUS: f32 = 18.;
+pub const STAGE_RADIUS: f32 = 16.;
+pub const DOCK_RADIUS: f32 = 16.;
+pub const CARD_RADIUS: f32 = 14.;
+pub const PANEL_RADIUS: f32 = 12.;
+
+pub fn scroll_padding() -> iced::Padding {
+    iced::Padding {
+        top: 0.,
+        right: SCROLL_GUTTER,
+        bottom: PAGE_INSET,
+        left: 0.,
+    }
+}
+
+pub fn shell_surface(theme: &Theme) -> container::Style {
+    container::Style::default().background(of(theme).shell)
+}
+
+pub fn stage_surface(theme: &Theme) -> container::Style {
+    let c = of(theme);
+    container::Style {
+        background: Some(c.bg.into()),
+        border: Border {
+            color: c.border_subtle,
+            width: 1.,
+            radius: STAGE_RADIUS.into(),
+        },
+        shadow: if c.is_light {
+            iced::Shadow {
+                color: Color::from_rgba(0.06, 0.04, 0.14, 0.04),
+                offset: iced::Vector::new(0., 2.),
+                blur_radius: 12.,
+            }
+        } else {
+            iced::Shadow::default()
+        },
+        ..Default::default()
+    }
 }
 
 pub fn text_paper(theme: &Theme) -> text::Style {
@@ -470,30 +526,93 @@ pub fn panel(theme: &Theme) -> container::Style {
         .border(Border {
             color: c.border_subtle,
             width: 1.,
-            radius: 12.0.into(),
+            radius: PANEL_RADIUS.into(),
         })
 }
 
 pub fn sidebar_surface(theme: &Theme) -> container::Style {
-    let c = of(theme);
-    container::Style::default()
-        .background(c.sidebar)
-        .border(Border {
-            color: c.border_subtle,
-            width: 1.,
-            radius: 0.0.into(),
-        })
+    container::Style::default().background(of(theme).sidebar)
 }
 
-pub fn bottom_bar(theme: &Theme) -> container::Style {
+pub fn sidebar_footer_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = of(theme);
-    container::Style::default()
-        .background(c.sidebar)
-        .border(Border {
+    let background = match status {
+        button::Status::Hovered => c.surface_hover,
+        button::Status::Pressed => c.panel_elevated,
+        _ => Color::TRANSPARENT,
+    };
+    let mut style = button::text(theme, status).with_background(background);
+    style.text_color = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        c.paper
+    } else {
+        c.muted
+    };
+    style.border = Border::default().rounded(BUTTON_RADIUS);
+    style
+}
+
+pub fn player_dock(theme: &Theme) -> container::Style {
+    let c = of(theme);
+    container::Style {
+        background: Some(c.dock.into()),
+        border: Border {
+            color: if c.is_light {
+                c.border_subtle
+            } else {
+                Color::from_rgba(1., 1., 1., 0.11)
+            },
+            width: 1.,
+            radius: DOCK_RADIUS.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0., 0., 0., if c.is_light { 0.08 } else { 0.36 }),
+            offset: iced::Vector::new(0., 6.),
+            blur_radius: 20.,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn glass_dock(theme: &Theme) -> container::Style {
+    let c = of(theme);
+    container::Style {
+        background: Some(c.glass.into()),
+        border: Border {
             color: c.border_subtle,
             width: 1.,
-            radius: 0.0.into(),
-        })
+            radius: DOCK_RADIUS.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0., 0., 0., if c.is_light { 0.07 } else { 0.28 }),
+            offset: iced::Vector::new(0., 6.),
+            blur_radius: 18.,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn glass_pill_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = of(theme);
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (background, border_color, text_color) = if status == button::Status::Disabled {
+            (c.glass, c.border_subtle, c.dim)
+        } else if active {
+            (c.accent_tint, c.accent_ring, c.accent_bright)
+        } else if hovered {
+            (c.surface_hover, c.border_strong, c.paper)
+        } else {
+            (c.glass, c.border_subtle, c.paper)
+        };
+        let mut style = button::text(theme, status).with_background(background);
+        style.text_color = text_color;
+        style.border = Border {
+            color: border_color,
+            width: 1.,
+            radius: BUTTON_RADIUS.into(),
+        };
+        style
+    }
 }
 
 pub fn tooltip_box(theme: &Theme) -> container::Style {
@@ -515,29 +634,6 @@ pub fn pill_badge(tint: Color, border_color: Color) -> container::Style {
     })
 }
 
-pub fn track_row_style(active: bool) -> impl Fn(&Theme) -> container::Style {
-    move |theme| {
-        let c = of(theme);
-        if active {
-            container::Style::default()
-                .background(c.accent_tint)
-                .border(Border {
-                    color: c.accent_ring,
-                    width: 1.,
-                    radius: 10.0.into(),
-                })
-        } else {
-            container::Style::default()
-                .background(c.surface_subtle)
-                .border(Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.,
-                    radius: 10.0.into(),
-                })
-        }
-    }
-}
-
 pub fn card_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = of(theme);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -555,7 +651,7 @@ pub fn card_button(theme: &Theme, status: button::Status) -> button::Style {
             c.border_subtle
         },
         width: 1.,
-        radius: 14.0.into(),
+        radius: CARD_RADIUS.into(),
     };
     style
 }
@@ -634,6 +730,38 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
         c.on_accent
     };
     style.border = Border::default().rounded(BUTTON_RADIUS);
+    if status != button::Status::Disabled {
+        style.shadow = iced::Shadow {
+            color: c.accent.scale_alpha(if c.is_light { 0.20 } else { 0.28 }),
+            offset: iced::Vector::new(0., 4.),
+            blur_radius: 14.,
+        };
+    }
+    style
+}
+
+pub fn primary_circle_button(theme: &Theme, status: button::Status) -> button::Style {
+    let c = of(theme);
+    let background = match status {
+        button::Status::Hovered => c.accent_bright,
+        button::Status::Pressed => c.primary_pressed,
+        button::Status::Disabled => c.panel_elevated,
+        _ => c.accent,
+    };
+    let mut style = button::primary(theme, status).with_background(background);
+    style.text_color = if status == button::Status::Disabled {
+        c.dim
+    } else {
+        c.on_accent
+    };
+    style.border = Border::default().rounded(999);
+    if status != button::Status::Disabled {
+        style.shadow = iced::Shadow {
+            color: c.accent.scale_alpha(if c.is_light { 0.22 } else { 0.30 }),
+            offset: iced::Vector::new(0., 4.),
+            blur_radius: 14.,
+        };
+    }
     style
 }
 
@@ -750,13 +878,24 @@ pub fn choice_card(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
                 c.border_subtle
             },
             width: if active { 1.5 } else { 1. },
-            radius: 12.0.into(),
+            radius: PANEL_RADIUS.into(),
         };
         style
     }
 }
 
 pub fn ghost_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    rounded_ghost_button(active, BUTTON_RADIUS)
+}
+
+pub fn transport_ghost_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    rounded_ghost_button(active, 999.)
+}
+
+fn rounded_ghost_button(
+    active: bool,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let c = of(theme);
         let background = if active {
@@ -783,7 +922,7 @@ pub fn ghost_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::
                 Color::TRANSPARENT
             },
             width: if active { 1. } else { 0. },
-            radius: BUTTON_RADIUS.into(),
+            radius: radius.into(),
         };
         style
     }
@@ -812,7 +951,7 @@ pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Sty
 }
 
 pub const SCROLLBAR_WIDTH: f32 = 6.;
-pub const SCROLL_GUTTER: f32 = 24.;
+pub const SCROLL_GUTTER: f32 = 20.;
 
 pub fn vertical_scrollbar() -> scrollable::Direction {
     scrollable::Direction::Vertical(

@@ -16,7 +16,7 @@ use crate::{
         App, Message,
         catalogue::Detail,
         settings::Action as SettingsAction,
-        transition::{OutgoingPage, PlayerScene as Scene},
+        transition::{OutgoingPage, PlayerScene as Scene, sidebar_width},
     },
     desktop,
     model::Page,
@@ -60,19 +60,46 @@ pub(super) fn app_view(app: &App) -> Element<'_, Message> {
             player::expanded(app, screen, cover, &title)
         });
     }
-    let backdrop = scenes[1..]
-        .iter()
-        .any(Option::is_some)
-        .then(|| player::backdrop(app));
+    let backdrop = (app.ambient_enabled() && scenes[1..].iter().any(Option::is_some))
+        .then(|| player::ambient_backdrop(app));
     let track_title = app.playback_view().track.map(|track| track.title());
     stack![
         player_transition::surfaces(scenes, backdrop, screen, transition, progress.clone()),
         cover_motion::layer(app, covers, progress),
         track_title.map(|label| title.layer(label)),
+        notice(app, screen == crate::model::PlayerScreen::Library),
     ]
     .width(Fill)
     .height(Fill)
     .into()
+}
+
+fn notice(app: &App, compact: bool) -> Option<Element<'_, Message>> {
+    let notice = app.notice()?;
+    let c = style::colors(app);
+    let dot = container(space().width(7).height(7)).style(move |_| {
+        container::Style::default()
+            .background(if notice.error { c.error } else { c.accent_bright })
+            .border(Border::default().rounded(4))
+    });
+    let card = container(
+        row![
+            dot,
+            container(text(&notice.text).size(13).color(c.paper)).max_width(380),
+            widgets::small_icon(Icon::Close, c.muted, "Закрыть", Some(Message::DismissNotice)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding { left: 16., ..iced::Padding::new(6.) })
+    .style(style::player_dock);
+    Some(
+        container(iced::widget::opaque(card))
+            .center_x(Fill)
+            .align_bottom(Fill)
+            .padding(iced::Padding::default().bottom(if compact { 94. } else { 136. }))
+            .into(),
+    )
 }
 
 fn page_body(app: &App, page: Page) -> Element<'_, Message> {
@@ -82,17 +109,17 @@ fn page_body(app: &App, page: Page) -> Element<'_, Message> {
         Page::Music => pages::catalogue::vk_library(app),
         Page::Playlists => pages::catalogue::vk_playlists(app),
         Page::Detail => pages::catalogue::vk_detail(app),
-        Page::Library(playlist) => pages::library::view(app, playlist),
+        Page::Library(playlist) => pages::library::view(app, playlist, app.library_view()),
     }
 }
 
 fn page_surface<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     container(content)
         .padding(iced::Padding {
-            top: 24.,
-            right: 6.,
+            top: style::PAGE_INSET,
+            right: style::STAGE_RIGHT_PAD,
             bottom: 0.,
-            left: 28.,
+            left: style::PAGE_INSET,
         })
         .width(Fill)
         .height(Fill)
@@ -111,6 +138,10 @@ fn outgoing_page<'a>(
         OutgoingPage::Detail(detail) => {
             Some(page_surface(pages::catalogue::vk_detail_view(app, Some(detail))))
         }
+        OutgoingPage::LocalPlaylist(playlist) => {
+            let (id, library) = playlist.view();
+            Some(page_surface(pages::library::view(app, Some(id), library)))
+        }
     }
 }
 
@@ -122,143 +153,244 @@ fn browser<'a>(app: &'a App, cover: &cover_motion::Slot) -> Element<'a, Message>
         Some((frame, outgoing)) => (Some(frame), outgoing),
         None => (None, None),
     };
-    let stage = page_transition::surfaces(current, outgoing, frame);
+    let stage_card = container(page_transition::surfaces(current, outgoing, frame))
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(style::stage_surface);
+    let stage = container(stage_card)
+        .padding(iced::Padding {
+            top: style::SHELL_GAP,
+            right: style::SHELL_SIDE,
+            bottom: 0.,
+            left: 0.,
+        })
+        .width(Fill)
+        .height(Fill);
     let bottom = player::compact(app, cover);
     let shell = column![
         row![sidebar(app), stage].height(Fill),
         container(bottom)
-            .padding([10, 24])
-            .width(Fill)
-            .style(style::bottom_bar),
+            .padding(iced::Padding {
+                top: style::DOCK_GAP,
+                right: style::SHELL_SIDE,
+                bottom: style::SHELL_GAP,
+                left: style::SHELL_SIDE,
+            })
+            .width(Fill),
     ];
     container(shell)
         .width(Fill)
         .height(Fill)
-        .style(style::bg_surface)
+        .style(style::shell_surface)
         .into()
 }
 
 fn sidebar(app: &App) -> Element<'_, Message> {
     let c = style::colors(app);
+    let width = app.sidebar_width();
+    let compact = width < 206.;
     let active = app.active_nav_page();
-    let active_index = match active {
-        Page::Home => Some(0),
-        Page::Search => Some(1),
-        Page::Music => Some(2),
-        Page::Playlists => Some(3),
-        _ => None,
-    };
+    let links = [
+        ("Главная", Icon::Home, Page::Home),
+        ("Поиск", Icon::Search, Page::Search),
+        ("Моя музыка", Icon::Music, Page::Music),
+        ("Плейлисты", Icon::Playlists, Page::Playlists),
+    ];
     let nav = animate::sidebar_nav(
-        active_index,
-        vec![
-            nav_button("Главная", Icon::Home, Page::Home, active, c),
-            nav_button("Поиск", Icon::Search, Page::Search, active, c),
-            nav_button("Моя музыка", Icon::Music, Page::Music, active, c),
-            nav_button("Плейлисты", Icon::Playlists, Page::Playlists, active, c),
-        ],
+        links.iter().position(|(_, _, page)| *page == active),
+        app.animations_enabled(),
+        links
+            .into_iter()
+            .map(|(label, icon, page)| {
+                let selected = page == active;
+                let color = if selected { c.accent_bright } else { c.muted };
+                let glyph = icons::draw_sized(icon, color, 19.);
+                let content = sidebar_item(glyph.into(), label, compact);
+                let item = button(content)
+                    .padding(0)
+                    .width(Fill)
+                    .style(style::nav_button(selected))
+                    .on_press(Message::Page(page));
+                sidebar_hint(item.into(), label, compact)
+            })
+            .collect(),
     );
 
+    let collapsed = app.sidebar_collapsed();
+    let toggle = sidebar_hint(
+        button(container(icons::draw_sized(Icon::Panel(collapsed), c.muted, 20.)).center(36))
+            .style(style::ghost_button(false))
+            .padding(0)
+            .on_press(Message::Settings(SettingsAction::ToggleSidebar))
+            .into(),
+        if collapsed {
+            "Развернуть панель"
+        } else {
+            "Свернуть панель"
+        },
+        true,
+    );
+    let mut header = row![container(toggle).center_x(48)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if !compact {
+        header = header
+            .push(
+                image(desktop::logo_handle(app.resolved_icon()))
+                    .width(32)
+                    .height(32),
+            )
+            .push(text("fkmusic").size(22).font(style::DISPLAY).color(c.paper));
+    }
+
     let services = app.service_status();
-    let vk_dot = services.vk_online.then_some("ВК");
-    let yt_dot = services.youtube_connected.then_some("YT");
-    let sc_dot = services.soundcloud_connected.then_some("SC");
-    let status_pills = (vk_dot.is_some() || yt_dot.is_some() || sc_dot.is_some()).then(|| {
-        let mut dots = row![].spacing(6).align_y(Alignment::Center);
-        for label in [vk_dot, yt_dot, sc_dot].into_iter().flatten() {
-            dots = dots.push(
-                container(
-                    row![
-                        container(space().width(6).height(6)).style(|theme| {
-                            let c = style::of(theme);
-                            container::Style::default()
-                                .background(c.connected)
-                                .border(Border::default().rounded(3))
-                        }),
-                        text(label).size(11).color(c.muted),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
+    let services: Vec<_> = [
+        (services.vk_online, "ВК", Icon::PlatformVk),
+        (
+            services.youtube_connected,
+            "YouTube Music",
+            Icon::PlatformYouTube,
+        ),
+        (
+            services.soundcloud_connected,
+            "SoundCloud",
+            Icon::PlatformSoundCloud,
+        ),
+    ]
+    .into_iter()
+    .filter(|(connected, _, _)| *connected)
+    .collect();
+    let status = (!services.is_empty()).then(|| {
+        let count = services.len();
+        let layout = ServiceLayout::new(width, count, app.page_size().height < 530.);
+        let mut badges = stack![space().width(Fill).height(layout.height)];
+        for (index, (_, label, icon)) in services.into_iter().enumerate() {
+            let fade = layout.fade;
+            let color = animate::lerp_color(c.muted, c.connected, fade);
+            let badge = container(
+                row![
+                    icons::draw_sized(icon, color, 16. - 2. * fade),
+                    container(space().width(5. * (1. - fade)).height(5.)).style(move |_| {
+                        container::Style::default()
+                            .background(c.connected.scale_alpha(1. - fade))
+                            .border(Border::default().rounded(3))
+                    }),
+                ]
+                .spacing(4. * (1. - fade))
+                .align_y(Alignment::Center),
+            )
+            .center_x(layout.badge_width)
+            .center_y(26)
+            .style(move |_| {
+                style::pill_badge(
+                    c.panel.scale_alpha(1. - fade),
+                    c.border_subtle.scale_alpha(1. - fade),
                 )
-                .padding([3, 8])
-                .style(|theme| {
-                    let c = style::of(theme);
-                    style::pill_badge(c.panel, c.border_subtle)
-                }),
-            );
+            });
+            let hint = sidebar_hint(badge.into(), label, true);
+            badges = badges.push(container(hint).padding(layout.offset(index)));
         }
-        dots
+        badges
     });
-
-    let settings = button(
-        row![
-            icons::draw_sized(Icon::Settings, c.muted, 17.),
-            text("Настройки").size(14).color(c.paper),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .style(style::secondary_button)
-    .padding([10, 14])
-    .on_press(Message::Settings(SettingsAction::Open(None)))
-    .width(Fill);
-
+    let gear = icons::gear(c.muted, app.animations_enabled(), width - 24.);
+    let settings = button(sidebar_item(gear, "Настройки", compact))
+        .style(style::sidebar_footer_button)
+        .padding(0)
+        .on_press(Message::Settings(SettingsAction::Open(None)))
+        .width(Fill);
     container(
         column![
-            row![
-                image(desktop::logo_handle(app.resolved_icon()))
-                    .width(36)
-                    .height(36),
-                text("fkmusic")
-                    .size(24)
-                    .font(style::DISPLAY)
-                    .color(c.paper),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            header,
             scrollable(nav)
                 .direction(style::vertical_scrollbar())
                 .style(style::scroll_style)
                 .height(Fill),
-            column![status_pills, settings].spacing(8),
+            status,
+            sidebar_hint(settings.into(), "Настройки", compact),
         ]
-        .spacing(18),
+        .spacing(14),
     )
-    .width(228)
+    .width(width)
     .height(Fill)
-    .padding(18)
+    .padding([18, 12])
     .style(style::sidebar_surface)
     .into()
 }
 
-fn nav_button(
-    label: &str,
-    icon: Icon,
-    page: Page,
-    active_page: Page,
-    c: style::Palette,
-) -> Element<'_, Message> {
-    let active = page == active_page;
-    let icon_color = if active { c.accent_bright } else { c.muted };
-    button(
-        row![
-            space().width(3).height(16),
-            icons::draw_sized(icon, icon_color, 17.),
-            container(
-                text(label)
-                    .size(14)
-                    .font(style::STRONG)
-                    .wrapping(text::Wrapping::None),
+struct ServiceLayout {
+    badge_width: f32,
+    height: f32,
+    left: f32,
+    dx: f32,
+    dy: f32,
+    fade: f32,
+}
+
+impl ServiceLayout {
+    fn new(width: f32, count: usize, low: bool) -> Self {
+        let full = sidebar_width(false);
+        let t = ((full - width) / (full - sidebar_width(true))).clamp(0., 1.);
+        let inner = width - 24.;
+        let gaps = (count - 1) as f32;
+        let fade = if low { t } else { 0. };
+        let badge_width = 40. - 26. * fade;
+        // Separate vertically before closing the horizontal gaps so badges never overlap.
+        let (dx, dy) = if low {
+            (badge_width + 6. - 4. * t, 0.)
+        } else {
+            let available = (inner - badge_width) / gaps.max(1.);
+            (
+                (46. * (1. - t.powi(3))).min(available),
+                30. * (1. - (1. - t).powi(3)),
             )
-            .width(Fill)
-            .clip(true),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        };
+        Self {
+            badge_width,
+            height: 26. + gaps * dy,
+            left: (inner - badge_width - gaps * dx) / 2.,
+            dx,
+            dy,
+            fade,
+        }
+    }
+
+    fn offset(&self, index: usize) -> iced::Padding {
+        let i = index as f32;
+        iced::Padding::default()
+            .left(self.left + i * self.dx)
+            .top(i * self.dy)
+    }
+}
+
+fn sidebar_item<'a>(
+    icon: Element<'a, Message>,
+    label: &'static str,
+    compact: bool,
+) -> Element<'a, Message> {
+    let mut item = row![container(icon).center_x(48)].align_y(Alignment::Center);
+    if !compact {
+        item = item.push(text(label).size(14).font(style::STRONG));
+    }
+    container(item).width(Fill).center_y(42).into()
+}
+
+fn sidebar_hint<'a>(
+    item: Element<'a, Message>,
+    label: &'static str,
+    show: bool,
+) -> Element<'a, Message> {
+    if !show {
+        return item;
+    }
+    iced::widget::tooltip(
+        item,
+        container(text(label).size(13))
+            .padding([5, 9])
+            .style(style::tooltip_box),
+        iced::widget::tooltip::Position::Right,
     )
-    .padding([9, 10])
-    .width(Fill)
-    .style(style::nav_button(active))
-    .on_press(Message::Page(page))
+    .gap(6)
     .into()
 }
 

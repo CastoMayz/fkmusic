@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from scripts.youtube_bridge import (
     BridgeError,
     account,
+    add_youtube_session,
     browser_headers,
     browser_login,
     create_client,
@@ -27,6 +28,23 @@ def browse_response(logged_in):
 
 
 class AccountTests(unittest.TestCase):
+    def test_playback_session_is_secure_and_scoped_to_youtube(self):
+        from http.cookiejar import CookieJar
+        from urllib.request import Request
+
+        jar = CookieJar()
+        add_youtube_session(jar, "SID=abc=xyz; bad name=value; unsafe=one\r\ntwo")
+        for url, expected in [
+            ("https://www.youtube.com/watch", "SID=abc=xyz"),
+            ("http://www.youtube.com/watch", None),
+            ("https://media.googlevideo.com/", None),
+            ("https://youtube.com.example.com/", None),
+        ]:
+            request = Request(url)
+            jar.add_cookie_header(request)
+            self.assertEqual(request.get_header("Cookie"), expected)
+
+
     def test_import_only_keeps_supported_headers_and_uses_fresh_authorization(self):
         raw = ('Cookie: __Secure-3PAPISID=test-value\nX-Goog-Visitor-Id: fixture\n'
                'X-Goog-AuthUser: 2\nAuthorization: stale\nOrigin: https://example.com')

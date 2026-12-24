@@ -1,3 +1,4 @@
+use crate::view::widgets::Control;
 use iced::widget::{button, column, container, row, scrollable, space, stack, text};
 use iced::{Alignment, Border, Color, Element, Fill};
 
@@ -17,7 +18,7 @@ use crate::{
         pages::catalogue::playlist_grid_card,
         style,
         widgets::{
-            cover, empty, heading, loading_box, platform_icon, small_icon, timestamp,
+            cover, empty, heading, loading_box, small_icon, timestamp,
             track_row_with_play, wave_icon, wave_switch,
         },
     },
@@ -31,7 +32,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
     let music = app.music_view();
     let wave = app.wave_view();
     let playlists = app.playlists_view();
-    let window = app.window_size();
+    let window = app.page_size();
     let wide = home_track_columns(window.width) == 2;
     let playing = playback.playing;
     let same_wave_active = wave.active && wave.active_source == wave.source;
@@ -76,7 +77,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         } else if !wave.selected_labels.is_empty() {
             format!("Настроено: {}", wave.selected_labels.join(" · "))
         } else {
-            format!("Волна {} запущена", wave.source.wave_label())
+            wave.source.started_label().to_owned()
         }
     } else if !wave.selected_labels.is_empty() {
         format!("Выбрано: {}", wave.selected_labels.join(" · "))
@@ -84,7 +85,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         match wave.source {
             WaveSource::Fk => {
                 if wave.fk_wave_platforms.len() >= Platform::ALL.len() {
-                    "Общая волна по всем площадкам с учётом твоих вкусов".to_owned()
+                    "Музыка со всех площадок с учётом твоих вкусов".to_owned()
                 } else {
                     let list = wave
                         .fk_wave_platforms
@@ -92,7 +93,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
                         .map(|platform| platform.label())
                         .collect::<Vec<_>>()
                         .join(" + ");
-                    format!("Общая волна: {list}")
+                    format!("Музыка из {list}")
                 }
             }
             WaveSource::Vk => "Персональная волна рекомендаций и открытий".to_owned(),
@@ -178,7 +179,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center),
     )
     .on_press_maybe(action)
-    .padding([10, 22])
+    .padding(Control::Lg.padding(if matches!(icon, Icon::Play) { 6. } else { 3. }, 0.))
     .style(style::primary_button);
 
     let tune_active = wave.settings_open || !wave.selected_labels.is_empty();
@@ -215,7 +216,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center),
         )
         .on_press(Message::Wave(WaveAction::ToggleSettings))
-        .padding([9, 15])
+        .padding(Control::Lg.padding(2., 0.))
         .style(style::ghost_button(tune_active))
     });
 
@@ -237,7 +238,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         .on_press(Message::PlayerScreen(PlayerScreen::Queue {
             from_track: false,
         }))
-        .padding([9, 16])
+        .padding(Control::Lg.padding(2., 0.))
         .style(style::ghost_button(false))
     });
 
@@ -276,7 +277,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
                     c.border_subtle
                 },
                 width: 1.,
-                radius: 14.0.into(),
+                radius: style::CARD_RADIUS.into(),
             },
             ..Default::default()
         }
@@ -316,7 +317,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
                             wave.active_source.is_fk().then(|| {
                                 let platform = track.platform();
                                 let tone = style::platform_tone(platform, c.is_light);
-                                icons::draw_sized(platform_icon(platform), tone.bright, 11.)
+                                icons::draw_sized(icons::platform_icon(platform), tone.bright, 11.)
                             }),
                             text(&track.artist)
                                 .size(12)
@@ -334,7 +335,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
                 .spacing(12)
                 .align_y(Alignment::Center),
             )
-            .padding(12)
+            .padding(style::CARD_PADDING)
             .width(side_card_width)
             .style(move |theme, status| {
                 let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -383,13 +384,13 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
                             .center_y(36),
                     )
                     .padding(0)
-                    .style(style::primary_button)
+                    .style(style::primary_circle_button)
                     .on_press_maybe(resume_action),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
             )
-            .padding(12)
+            .padding(style::CARD_PADDING)
             .width(side_card_width)
             .style(move |theme| glass_card_style(theme, false))
             .into(),
@@ -407,7 +408,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         ]
         .spacing(12),
     )
-    .padding(if wide { [18, 28] } else { [16, 22] })
+    .padding([20, style::PAGE_INSET as u16])
     .width(Fill)
     .height(Fill)
     .align_y(Alignment::Center);
@@ -428,7 +429,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
                 wave_palette,
                 c,
                 app.animations_enabled() && any_wave_playing,
-                18.,
+                style::HERO_RADIUS,
                 any_wave_playing.then_some(playback.meter).flatten(),
             ),
             hero_foreground,
@@ -450,7 +451,7 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
             border: Border {
                 color: style::of(theme).border_subtle,
                 width: 1.,
-                radius: 18.0.into(),
+                radius: style::HERO_RADIUS.into(),
             },
             ..Default::default()
         });
@@ -608,22 +609,18 @@ pub(in crate::view) fn view(app: &App) -> Element<'_, Message> {
         };
         body = body.push(
             column![
-                row![heading("Из ВК").size(22).width(Fill)].align_y(Alignment::Center),
+                row![heading("Моя музыка").size(22).width(Fill)].align_y(Alignment::Center),
                 content,
             ]
             .spacing(12),
         );
     }
 
-    scrollable(body.padding(iced::Padding {
-        right: style::SCROLL_GUTTER,
-        bottom: 24.,
-        ..Default::default()
-    }))
-    .direction(style::vertical_scrollbar())
-    .style(style::scroll_style)
-    .height(Fill)
-    .into()
+    scrollable(body.padding(style::scroll_padding()))
+        .direction(style::vertical_scrollbar())
+        .style(style::scroll_style)
+        .height(Fill)
+        .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,33 +639,19 @@ fn track_shelf<'a>(
 ) -> Element<'a, Message> {
     let c = style::colors(app);
     let play_all = (loaded && !tracks.is_empty()).then(|| {
-        button(
-            row![
-                icons::draw_sized(Icon::Play, c.paper, 13.),
-                text("Слушать").size(13).color(c.paper),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 14])
-        .style(style::secondary_button)
-        .on_press(Message::PlayPlatformLibrary(platform, None))
+        Control::Sm
+            .with_icon("Слушать", Icon::Play, c.paper)
+            .style(style::secondary_button)
+            .on_press(Message::PlayPlatformLibrary(platform, None))
     });
 
     let header = row![
         heading(title).size(22).width(Fill),
         play_all,
-        button(
-            row![
-                text("Все треки").size(13),
-                icons::draw_sized(Icon::ChevronRight, c.muted, 15.),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 14])
-        .style(style::secondary_button)
-        .on_press(Message::OpenLibrary(platform)),
+        Control::Sm
+            .with_icon("Все треки", Icon::ChevronRight, c.muted)
+            .style(style::secondary_button)
+            .on_press(Message::OpenLibrary(platform)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -682,8 +665,8 @@ fn track_shelf<'a>(
     } else if let Some(error) = error {
         column![
             text(error).size(14).color(c.error),
-            button("Повторить")
-                .padding([8, 16])
+            Control::Md
+                .action("Повторить")
                 .style(style::secondary_button)
                 .on_press(retry),
         ]
@@ -750,17 +733,10 @@ fn playlist_shelf<'a>(
     let c = style::colors(app);
     let header = row![
         heading(title).size(22).width(Fill),
-        button(
-            row![
-                text("Все плейлисты").size(13),
-                icons::draw_sized(Icon::ChevronRight, c.muted, 15.),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 14])
-        .style(style::secondary_button)
-        .on_press(Message::OpenPlaylists(platform)),
+        Control::Sm
+            .with_icon("Все плейлисты", Icon::ChevronRight, c.muted)
+            .style(style::secondary_button)
+            .on_press(Message::OpenPlaylists(platform)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -780,8 +756,8 @@ fn playlist_shelf<'a>(
     } else if let Some(error) = error {
         column![
             text(error).size(14).color(c.error),
-            button("Повторить")
-                .padding([8, 16])
+            Control::Md
+                .action("Повторить")
                 .style(style::secondary_button)
                 .on_press(retry),
         ]
@@ -862,8 +838,8 @@ fn wave_tuning_panel<'a>(
     } else if let Some(error) = wave.settings_error {
         column![
             text(error).size(13).color(c.error),
-            button("Повторить")
-                .padding([7, 14])
+            Control::Sm
+                .action("Повторить")
                 .style(style::secondary_button)
                 .on_press(Message::Wave(WaveAction::LoadSettings(source))),
         ]
@@ -911,7 +887,7 @@ fn wave_tuning_panel<'a>(
     };
 
     container(column![header, content].spacing(14))
-        .padding(18)
+        .padding(style::PANEL_PADDING)
         .width(Fill)
         .style(style::panel)
         .into()

@@ -17,6 +17,58 @@ fn input_description_keeps_available_quality_fields() {
     assert_eq!(aac.label(), "AAC · 48 кГц");
 }
 
+#[tokio::test]
+async fn seeks_through_prefetched_and_already_played_frames() {
+    let buffer = Arc::new(PcmBuffer::new(16, 4));
+    let mut pcm = BufferedPcm::new(buffer.clone());
+    assert_eq!(pcm.next(), Some(0.));
+    assert_eq!(pcm.next(), Some(0.));
+    assert_eq!(buffer.position(), 0);
+    assert!(!buffer.seek(0));
+
+    buffer.write(&[1., -1., 2., -2., 3., -3.]).await;
+    assert!(buffer.seek(4));
+    assert_eq!(buffer.position(), 4);
+    assert!(!buffer.started());
+    assert_eq!([pcm.next(), pcm.next()], [Some(3.), Some(-3.)]);
+    assert!(buffer.started());
+    assert!(!buffer.seek(6));
+
+    buffer.close();
+    assert!(buffer.seek(0));
+    assert_eq!(
+        pcm.by_ref().collect::<Vec<_>>(),
+        [1., -1., 2., -2., 3., -3.]
+    );
+    assert!(!buffer.seek(0));
+}
+
+#[tokio::test]
+async fn a_full_buffer_waits_for_playback_and_retains_recent_history() {
+    let buffer = Arc::new(PcmBuffer::new(8, 4));
+    let mut pcm = BufferedPcm::new(buffer.clone());
+    buffer.write(&[1., -1., 2., -2., 3., -3., 4., -4.]).await;
+    let mut write = std::pin::pin!(buffer.write(&[5., -5.]));
+    std::future::poll_fn(|cx| {
+        assert!(write.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    assert_eq!(
+        pcm.by_ref().take(6).collect::<Vec<_>>(),
+        [1., -1., 2., -2., 3., -3.]
+    );
+    write.await;
+    assert!(!buffer.seek(0));
+    assert!(buffer.seek(2));
+    buffer.close();
+    assert_eq!(
+        pcm.collect::<Vec<_>>(),
+        [2., -2., 3., -3., 4., -4., 5., -5.]
+    );
+}
+
 #[test]
 #[ignore = "requires FFmpeg with lavfi and MP3, AAC and FLAC encoders"]
 fn decodes_http_and_hls_without_audio_files() {
@@ -167,21 +219,13 @@ fn check_stalled_recovery(known_backup: bool) {
 
         let first = Url::parse(&format!("http://{host}/stalled")).unwrap();
         let backup = first.join("backup").unwrap();
-        let (sender, mut receiver) = mpsc::channel(QUEUE_CHUNKS);
         let state = Arc::new(StreamState::default());
-        let producer = StreamInput { sender, state };
-        let consuming = async {
-            let mut samples = Vec::new();
-            while let Some(chunk) = receiver.recv().await {
-                samples.extend(chunk);
-            }
-            samples
-        };
+        let producer = StreamInput { state: state.clone() };
         let opened = RwLock::new(Vec::new());
         let initial = if known_backup { vec![first.clone(), backup.clone()] } else { vec![first.clone()] };
-        let result = timeout(Duration::from_secs(16), async {
-            tokio::join!(
-                producer.run(
+        let result = timeout(
+            Duration::from_secs(16),
+            producer.run(
                     std::future::ready(initial),
                     || async {
                         assert!(!known_backup, "the known backup should work without resolving again");
@@ -189,15 +233,19 @@ fn check_stalled_recovery(known_backup: bool) {
                     },
                     Duration::ZERO, duration,
                     |url| opened.write().unwrap().push(url.clone()),
-                ),
-                consuming,
-            )
-        }).await;
+            ),
+        ).await;
         done.store(true, Ordering::Relaxed);
         server.join().unwrap();
-        let (result, samples) = result.expect("decoder recovery timed out");
+        let result = result.expect("decoder recovery timed out");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(*opened.read().unwrap(), vec![first, backup]);
+        let mut pcm = BufferedPcm::new(state.pcm.clone());
+        assert!(state.pcm.seek(5 * u64::from(RATE * u32::from(CHANNELS))));
+        assert!(pcm.next().unwrap() < 0.);
+        assert!(pcm.next().unwrap() < 0.);
+        assert!(state.pcm.seek(0));
+        let samples: Vec<_> = pcm.collect();
         assert!(samples.len().abs_diff(frames * 2) <= RATE as usize / 100, "wrong sample count: {}", samples.len());
         let crossing = samples.iter().position(|sample| *sample < 0.).unwrap();
         assert!(crossing.abs_diff(frames) <= RATE as usize / 100, "wrong resume position: {crossing}");
@@ -276,23 +324,9 @@ async fn check(encoder: &str, muxer: &str, expected: &str, hls: bool) {
     } else {
         Vec::new()
     };
-    let (sender, mut receiver) = mpsc::channel(QUEUE_CHUNKS);
     let state = Arc::new(StreamState::default());
     let producer = StreamInput {
-        sender,
         state: state.clone(),
-    };
-    let consuming = async {
-        let mut count = 0;
-        let mut signal = false;
-        while let Some(samples) = receiver.recv().await {
-            count += samples.len();
-            signal |= samples.iter().any(|sample| sample.abs() > 0.001);
-        }
-        assert!(
-            count >= 95_000 && signal,
-            "{expected} did not produce the reference signal: {count}"
-        );
     };
     let resolve = || async {
         assert_ne!(
@@ -302,19 +336,28 @@ async fn check(encoder: &str, muxer: &str, expected: &str, hls: bool) {
         Ok(urls.clone())
     };
     let winner = RwLock::new(None);
-    let (result, ()) = tokio::join!(
-        producer.run(
+    let result = producer
+        .run(
             std::future::ready(cached),
             resolve,
             Duration::ZERO,
             Duration::from_secs(1),
             |played| {
                 *winner.write().unwrap() = Some(played.clone());
-            }
-        ),
-        consuming
-    );
+            },
+        )
+        .await;
     assert!(result.is_ok(), "{expected}: {result:?}");
+    let mut count = 0;
+    let mut signal = false;
+    for sample in BufferedPcm::new(state.pcm.clone()) {
+        count += 1;
+        signal |= sample.abs() > 0.001;
+    }
+    assert!(
+        count >= 95_000 && signal,
+        "{expected} did not produce the reference signal: {count}"
+    );
     assert_eq!(winner.into_inner().unwrap(), Some(url));
     let format = state.format().expect("input stream format");
     assert_eq!(format.codec, expected);

@@ -17,7 +17,7 @@ use iced::{
 };
 
 use super::{
-    animate::{IMAGE_FADE_DURATION, ease_out_cubic},
+    animate::{IMAGE_FADE_DURATION, artwork_crop, ease_out_cubic},
     player::FrameProgress,
 };
 use crate::{
@@ -317,10 +317,29 @@ fn draw_cover(
     opacity: f32,
 ) {
     let c = style::of(theme);
+    let lift = ((bounds.width - 56.) / 180.).clamp(0., 1.);
     renderer.fill_quad(
         renderer::Quad {
             bounds,
-            border: Border::default().rounded(radius),
+            border: Border {
+                color: c.border_subtle,
+                width: 1.,
+                radius: radius.into(),
+            },
+            shadow: if lift > 0. {
+                iced::Shadow {
+                    color: iced::Color::from_rgba(
+                        0.,
+                        0.,
+                        0.,
+                        (if c.is_light { 0.16 } else { 0.42 }) * lift,
+                    ),
+                    offset: Vector::new(0., 10. * lift),
+                    blur_radius: 28. * lift,
+                }
+            } else {
+                iced::Shadow::default()
+            },
             ..renderer::Quad::default()
         },
         c.panel_elevated,
@@ -331,7 +350,7 @@ fn draw_cover(
             renderer,
             Layout::new(&node),
             handle,
-            None,
+            artwork_crop(handle),
             radius.into(),
             ContentFit::Cover,
             FilterMethod::Linear,

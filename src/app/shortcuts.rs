@@ -223,8 +223,7 @@ impl App {
             }
             Shortcut::TogglePlay => {
                 if self.player_track().is_some()
-                    && !self.restoring_session
-                    && !self.forgetting_session
+                    && !self.login.busy()
                 {
                     return self.handle(Message::Toggle);
                 }
@@ -235,7 +234,7 @@ impl App {
                 self.handle_shortcut(Shortcut::Seek(delta))
             }
             Shortcut::Seek(delta) => {
-                if self.restoring_session || self.forgetting_session {
+                if self.login.busy() {
                     return Task::none();
                 }
                 let Some(track) = self.player_track() else {

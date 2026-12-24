@@ -13,6 +13,7 @@ use crate::model::{
 use super::Source;
 
 const MAX_COMBINED_TRACKS: usize = 24;
+const MAX_SAME_PLATFORM_TAIL: usize = 2;
 const SEED_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -28,7 +29,7 @@ pub struct UnifiedWaveRequest {
     pub exclude_ids: Vec<String>,
     pub known_library_keys: HashSet<String>,
     pub taste: WaveTaste,
-    pub priority: Vec<Platform>,
+    pub previous_track: Option<Track>,
 }
 
 fn enabled_platforms(platforms: &[Platform]) -> Vec<Platform> {
@@ -508,35 +509,10 @@ fn combine_candidates_with_jitter(
         filtered = filter_buckets(&buckets, request, false);
     }
 
-    let rank_priority = |platform: Platform| {
-        request
-            .priority
-            .iter()
-            .position(|item| *item == platform)
-            .unwrap_or(usize::MAX)
-    };
-
-    // Deduplicate across all platforms keeping the highest-priority platform instance.
-    let mut unique: Vec<(Track, usize)> = Vec::new();
-    for (_, items) in filtered {
-        for (idx, track) in items {
-            if let Some(existing) = unique
-                .iter_mut()
-                .find(|(item, _)| tracks_equivalent(item, &track))
-            {
-                if rank_priority(track.platform()) < rank_priority(existing.0.platform()) {
-                    *existing = (track, existing.1.min(idx));
-                }
-            } else {
-                unique.push((track, idx));
-            }
-        }
-    }
-
     let language = selected_option(&request.options, "language");
     let diversity = selected_option(&request.options, "diversity");
     let mut by_platform: HashMap<Platform, Vec<(Track, f32)>> = HashMap::new();
-    for (track, rank) in unique {
+    for (rank, track) in filtered.into_iter().flat_map(|(_, items)| items) {
         let mut score = -(rank as f32) * 0.28;
         let artist_key = normalize_artist(&track.artist);
         let artist_taste = request
@@ -581,21 +557,11 @@ fn combine_candidates_with_jitter(
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
 
-    let enabled = enabled_platforms(&request.platforms);
-    let order: Vec<Platform> = request
-        .priority
-        .iter()
-        .copied()
-        .filter(|platform| enabled.contains(platform))
-        .chain(
-            enabled
-                .iter()
-                .copied()
-                .filter(|platform| !request.priority.contains(platform)),
-        )
-        .collect();
-
-    interleave_platforms(by_platform, &order, MAX_COMBINED_TRACKS)
+    interleave_platforms(
+        by_platform,
+        &enabled_platforms(&request.platforms),
+        request.previous_track.as_ref(),
+    )
 }
 
 fn filter_buckets(
@@ -720,62 +686,58 @@ fn diversity_score(
 fn interleave_platforms(
     mut by_platform: HashMap<Platform, Vec<(Track, f32)>>,
     order: &[Platform],
-    limit: usize,
+    previous_track: Option<&Track>,
 ) -> Vec<Track> {
-    let mut result = Vec::with_capacity(limit);
-    let mut last_artist: Option<String> = None;
-    let mut cursor = 0usize;
+    let mut result = Vec::with_capacity(MAX_COMBINED_TRACKS);
+    let mut used_platforms = HashSet::new();
+    let mut streak = 0;
+    let mut last_platform = previous_track.map(Track::platform);
+    let mut last_artist = previous_track.map(|track| normalize_artist(&track.artist));
+    let mut cursor = last_platform
+        .and_then(|platform| order.iter().position(|&item| item == platform))
+        .map_or(0, |index| (index + 1) % order.len());
 
-    while result.len() < limit {
-        let mut picked = None;
-        for offset in 0..order.len() {
-            let platform = order[(cursor + offset) % order.len()];
-            let Some(bucket) = by_platform.get_mut(&platform) else {
-                continue;
-            };
-            if bucket.is_empty() {
-                continue;
-            }
-            if let Some(pos) = bucket.iter().take(3).position(|(track, _)| {
-                let artist = normalize_artist(&track.artist);
-                last_artist.as_deref() != Some(artist.as_str()) || artist.is_empty()
-            }) {
-                let (track, _) = bucket.remove(pos);
-                picked = Some((platform, track, (cursor + offset + 1) % order.len()));
-                break;
-            }
-        }
-
-        if picked.is_none() {
-            // All head candidates match the last artist; take the best remaining track.
-            let best_platform = order
-                .iter()
-                .copied()
-                .filter_map(|platform| {
-                    by_platform
-                        .get(&platform)
-                        .and_then(|list| list.first().map(|(_, score)| (platform, *score)))
-                })
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(platform, _)| platform);
-            let Some(platform) = best_platform else {
-                break;
-            };
-            if let Some(bucket) = by_platform.get_mut(&platform)
-                && !bucket.is_empty()
-            {
-                let (track, _) = bucket.remove(0);
-                picked = Some((platform, track, (cursor + 1) % order.len()));
-            }
-        }
-
-        let Some((_, track, next_cursor)) = picked else {
+    while result.len() < MAX_COMBINED_TRACKS {
+        let picked = (0..order.len()).find_map(|offset| {
+            let index = (cursor + offset) % order.len();
+            let platform = order[index];
+            let bucket = by_platform.get(&platform)?;
+            (!bucket.is_empty()).then_some((index, platform))
+        });
+        let Some((index, platform)) = picked else {
             break;
         };
-        let artist = normalize_artist(&track.artist);
-        last_artist = (!artist.is_empty()).then_some(artist);
+
+        if Some(platform) == last_platform {
+            if used_platforms.len() > 1 && streak >= MAX_SAME_PLATFORM_TAIL {
+                // Refill soon once a mixed batch runs out of alternatives.
+                break;
+            }
+            streak += 1;
+        } else {
+            streak = 1;
+        }
+
+        let bucket = by_platform
+            .get_mut(&platform)
+            .expect("selected platform has candidates");
+        let different_artist = bucket.iter().take(3).position(|(track, _)| {
+            let artist = normalize_artist(&track.artist);
+            artist.is_empty() || last_artist.as_deref() != Some(artist.as_str())
+        });
+        let (track, _) = bucket.remove(different_artist.unwrap_or(0));
+        // Keep alternate copies available until the track is placed in the queue.
+        let key = canonical_track_key(&track);
+        for bucket in by_platform.values_mut() {
+            bucket.retain(|(candidate, _)| {
+                !candidate.same(&track) && (key.is_empty() || canonical_track_key(candidate) != key)
+            });
+        }
+        used_platforms.insert(platform);
+        last_platform = Some(platform);
+        last_artist = Some(normalize_artist(&track.artist));
         result.push(track);
-        cursor = next_cursor;
+        cursor = (index + 1) % order.len();
     }
 
     result
@@ -826,7 +788,7 @@ mod tests {
             exclude_ids: Vec::new(),
             known_library_keys: HashSet::new(),
             taste: WaveTaste::default(),
-            priority: vec![Platform::Vk, Platform::YouTube, Platform::SoundCloud],
+            previous_track: None,
         }
     }
 
@@ -923,7 +885,7 @@ mod tests {
 
         assert!(!result.iter().any(|track| track.same(&sc_excl)));
         assert!(!result.iter().any(|track| track.same(&vk_cool)));
-        // Shared track kept once, and VK preferred over YouTube.
+        // The VK copy was selected first, so the YouTube copy is dropped.
         let shared_hits: Vec<_> = result
             .iter()
             .filter(|track| tracks_equivalent(track, &vk_shared))
@@ -954,6 +916,65 @@ mod tests {
         );
         assert_eq!(fallback.len(), 1);
         assert!(fallback[0].same(&vk_cool));
+    }
+
+    #[test]
+    fn refill_uses_an_alternate_copy_and_limits_the_single_platform_tail() {
+        let previous = make_track("1", "last", "Last Artist", "Previous", 200);
+        let vk_shared = make_track("1", "shared", "Shared Artist", "Shared", 200);
+        let yt_shared = make_track(YOUTUBE_OWNER, "yt1", "Shared Artist", "Shared (Audio)", 202);
+        let mut vk_tracks = vec![vk_shared.clone()];
+        vk_tracks.extend((0..6).map(|id| {
+            make_track(
+                "1",
+                &id.to_string(),
+                "Other Artist",
+                &format!("Song {id}"),
+                200,
+            )
+        }));
+        let mut request = base_request();
+        request.previous_track = Some(previous);
+
+        let result = combine_candidates_with_jitter(
+            vec![
+                (Platform::Vk, vk_tracks.clone()),
+                (Platform::YouTube, vec![yt_shared.clone()]),
+            ],
+            &request,
+            false,
+        );
+
+        assert!(result[0].same(&yt_shared));
+        assert!(!result.iter().any(|track| track.same(&vk_shared)));
+        assert_eq!(result.len(), 3);
+        assert!(result[1..].iter().all(|track| track.platform().is_vk()));
+
+        let single_platform =
+            combine_candidates_with_jitter(vec![(Platform::Vk, vk_tracks)], &request, false);
+        assert_eq!(single_platform.len(), 7);
+    }
+
+    #[test]
+    fn alternate_platform_is_used_even_if_its_next_track_has_the_same_artist() {
+        let previous = make_track("1", "last", "Shared Artist", "Previous", 200);
+        let vk = make_track("1", "next", "Other Artist", "Next", 200);
+        let youtube = make_track(YOUTUBE_OWNER, "yt1", "Shared Artist", "Another", 200);
+        let soundcloud = make_track(SOUNDCLOUD_OWNER, "sc1", "Third Artist", "New Song", 200);
+        let mut request = base_request();
+        request.previous_track = Some(previous);
+
+        let result = combine_candidates_with_jitter(
+            vec![
+                (Platform::Vk, vec![vk]),
+                (Platform::YouTube, vec![youtube.clone()]),
+                (Platform::SoundCloud, vec![soundcloud]),
+            ],
+            &request,
+            false,
+        );
+
+        assert!(result[0].same(&youtube));
     }
 
     #[test]

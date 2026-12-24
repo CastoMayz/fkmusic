@@ -97,6 +97,17 @@ pub struct Library {
     db: Connection,
 }
 
+fn playlist_name_error(error: rusqlite::Error) -> String {
+    if matches!(&error, rusqlite::Error::SqliteFailure(code, _)
+        if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+    {
+        "Плейлист с таким названием уже существует".into()
+    } else {
+        eprintln!("Не удалось сохранить название плейлиста: {error}");
+        "Не удалось сохранить плейлист. Проверь доступ к папке данных приложения и свободное место на диске.".into()
+    }
+}
+
 impl Library {
     pub fn open(root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(root)?;
@@ -123,6 +134,12 @@ impl Library {
                 track INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
                 position INTEGER NOT NULL, PRIMARY KEY (playlist, track)
             );
+            CREATE INDEX IF NOT EXISTS playlist_tracks_by_track ON playlist_tracks(track);
+            CREATE TEMP TRIGGER prune_unlinked_track AFTER DELETE ON main.playlist_tracks
+            WHEN NOT EXISTS (SELECT 1 FROM playlist_tracks WHERE track=OLD.track)
+            BEGIN
+                DELETE FROM tracks WHERE id=OLD.track;
+            END;
             INSERT OR IGNORE INTO playlists (id, name) VALUES (1, 'Избранное');
             CREATE TABLE IF NOT EXISTS last_playback (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -169,6 +186,14 @@ impl Library {
                 "ALTER TABLE tracks ADD COLUMN subtitle TEXT;
                 ALTER TABLE tracks ADD COLUMN artwork TEXT;
                 PRAGMA user_version = 2;",
+            )?;
+        }
+        if version < 3 {
+            // Older versions did not distinguish offline ratings from synced ones.
+            transaction.execute_batch(
+                "ALTER TABLE disliked_tracks ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
+                 UPDATE disliked_tracks SET remote=1 WHERE platform IN ('vk', 'youtube');
+                 PRAGMA user_version = 3;",
             )?;
         }
         transaction.commit()?;
@@ -337,12 +362,14 @@ impl Library {
             .collect()
     }
 
-    pub fn create_playlist(&self, name: &str) -> rusqlite::Result<i64> {
-        self.db.query_row(
-            "INSERT INTO playlists(name) VALUES (?1) RETURNING id",
-            [name],
-            |row| row.get(0),
-        )
+    pub fn create_playlist(&self, name: &str) -> Result<i64, String> {
+        self.db
+            .query_row(
+                "INSERT INTO playlists(name) VALUES (?1) RETURNING id",
+                [name.trim()],
+                |row| row.get(0),
+            )
+            .map_err(playlist_name_error)
     }
 
     pub fn add_to(&self, playlist: i64, id: i64) -> rusqlite::Result<()> {
@@ -357,14 +384,6 @@ impl Library {
             "DELETE FROM playlist_tracks WHERE playlist=?1 AND track=?2",
             params![playlist, id],
         )?;
-        if playlist == FAVORITES {
-            self.db.execute(
-                "DELETE FROM tracks
-                 WHERE id=?1
-                   AND NOT EXISTS (SELECT 1 FROM playlist_tracks WHERE track=?1)",
-                [id],
-            )?;
-        }
         Ok(())
     }
 
@@ -462,25 +481,25 @@ impl Library {
 
     pub fn disliked_tracks(&self) -> rusqlite::Result<Vec<DislikedTrack>> {
         let mut stmt = self.db.prepare(
-            "SELECT track_key, track_json
+            "SELECT track_key, track_json, remote
              FROM disliked_tracks
              ORDER BY updated_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?))
         })?;
         let mut tracks = Vec::new();
         for row in rows {
-            let (track_key, raw) = row?;
+            let (track_key, raw, remote) = row?;
             if let Ok(track) = serde_json::from_str::<Track>(&raw) {
-                tracks.push(DislikedTrack { track_key, track });
+                tracks.push(DislikedTrack { track_key, track, remote });
             }
         }
         Ok(tracks)
     }
 
-    pub fn set_disliked(&self, track: &Track, disliked: bool) -> rusqlite::Result<()> {
-        self.set_disliked_at(track, disliked, unix_now_secs())
+    pub fn set_disliked(&self, track: &Track, disliked: bool, remote: bool) -> rusqlite::Result<()> {
+        self.set_disliked_at(track, disliked, remote, unix_now_secs())
     }
 
     pub fn remove_disliked_key(&self, key: &str) -> rusqlite::Result<()> {
@@ -489,12 +508,13 @@ impl Library {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn clear_disliked_tracks(&self) -> rusqlite::Result<()> {
         self.db.execute("DELETE FROM disliked_tracks", [])?;
         Ok(())
     }
 
-    fn set_disliked_at(&self, track: &Track, disliked: bool, now: i64) -> rusqlite::Result<()> {
+    fn set_disliked_at(&self, track: &Track, disliked: bool, remote: bool, now: i64) -> rusqlite::Result<()> {
         let key = track.vk_key();
         if !disliked {
             return self.remove_disliked_key(&key);
@@ -507,13 +527,14 @@ impl Library {
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         self.db.execute(
             "INSERT INTO disliked_tracks (
-                track_key, platform, artist_key, canonical_key, track_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                track_key, platform, artist_key, canonical_key, track_json, updated_at, remote
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(track_key) DO UPDATE SET
                platform=excluded.platform,
                artist_key=excluded.artist_key,
                canonical_key=excluded.canonical_key,
                track_json=excluded.track_json,
+               remote=excluded.remote,
                updated_at=excluded.updated_at",
             params![
                 key,
@@ -521,7 +542,8 @@ impl Library {
                 artist_key,
                 canonical_key,
                 json,
-                now
+                now,
+                remote
             ],
         )?;
         if !artist_key.is_empty() {
@@ -536,24 +558,28 @@ impl Library {
         Ok(())
     }
 
-    pub fn rename_playlist(&self, playlist: i64, name: &str) -> rusqlite::Result<usize> {
+    pub fn rename_playlist(&self, playlist: i64, name: &str) -> Result<usize, String> {
         if playlist == FAVORITES {
             return Ok(0);
         }
-        self.db.execute(
-            "UPDATE playlists SET name=?2 WHERE id=?1 AND id!=?3",
-            params![playlist, name, FAVORITES],
-        )
+        self.db
+            .execute(
+                "UPDATE playlists SET name=?2 WHERE id=?1 AND id!=?3",
+                params![playlist, name.trim(), FAVORITES],
+            )
+            .map_err(playlist_name_error)
     }
 
     pub fn delete_playlist(&self, playlist: i64) -> rusqlite::Result<usize> {
         if playlist == FAVORITES {
             return Ok(0);
         }
-        self.db.execute(
-            "DELETE FROM playlists WHERE id=?1 AND id!=?2",
-            params![playlist, FAVORITES],
-        )
+        // Version 1 databases may lack the cascading foreign key.
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM playlist_tracks WHERE playlist=?1", [playlist])?;
+        let deleted = tx.execute("DELETE FROM playlists WHERE id=?1", [playlist])?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn record_wave_positive(
@@ -860,6 +886,12 @@ mod tests {
         let current = library.tracks(Some(FAVORITES)).unwrap().remove(0).track;
         assert_eq!(current.artwork, updated.artwork);
         assert_eq!(current.subtitle, updated.subtitle);
+
+        let id = library.create_playlist("Старый список").unwrap();
+        library.add_to(id, original.id).unwrap();
+        library.remove_from(FAVORITES, original.id).unwrap();
+        library.delete_playlist(id).unwrap();
+        assert!(library.tracks(None).unwrap().is_empty());
         assert_eq!(library.volume().unwrap(), None);
         library.save_volume(SavedVolume::new(0.4, 0.4)).unwrap();
         assert_eq!(library.volume().unwrap(), Some(SavedVolume::new(0.4, 0.4)));
@@ -940,7 +972,41 @@ mod tests {
                 .iter()
                 .any(|(id, _)| *id == playlist_id)
         );
+        assert!(library.tracks(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn playlist_removal_keeps_shared_tracks_favorites_and_wave_signals() {
+        let library = Library::demo().unwrap();
+        let tracks = crate::model::demo_tracks();
+        let first = library.create_playlist("Первый").unwrap();
+        let second = library.create_playlist("Второй").unwrap();
+        let shared = library.save(&tracks[0]).unwrap();
+        let liked = library.save(&tracks[1]).unwrap();
+        library.add_to(first, shared).unwrap();
+        library.add_to(second, shared).unwrap();
+        library.add_to(first, liked).unwrap();
+        library.add_to(FAVORITES, liked).unwrap();
+        library
+            .record_wave_positive("artist", "song", &tracks[0], 1.5)
+            .unwrap();
+        library.delete_playlist(first).unwrap();
+        assert_eq!(library.tracks(None).unwrap().len(), 2);
+        library.remove_from(second, shared).unwrap();
         assert_eq!(library.tracks(None).unwrap().len(), 1);
+        assert_eq!(library.favorite_tracks().unwrap()[0].id, tracks[1].id);
+        assert_eq!(library.wave_taste().unwrap().seeds.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_playlist_names_are_rejected_after_trimming() {
+        let library = Library::demo().unwrap();
+        library.create_playlist(" Один ").unwrap();
+        let id = library.create_playlist("Два").unwrap();
+        let message = "Плейлист с таким названием уже существует";
+        assert_eq!(library.create_playlist("Один").unwrap_err(), message);
+        assert_eq!(library.rename_playlist(id, " Один ").unwrap_err(), message);
+        assert_eq!(library.rename_playlist(id, "Два").unwrap(), 1);
     }
 
     #[test]
@@ -968,6 +1034,7 @@ mod tests {
             icon: AppIconChoice::Monochrome,
             ambient_backdrop: false,
             animations: false,
+            sidebar_collapsed: true,
             close_behavior: CloseBehavior::Quit,
         };
         library.save_settings(&custom).unwrap();
@@ -998,6 +1065,7 @@ mod tests {
         assert_eq!(restored.icon, AppIconChoice::Monochrome);
         assert!(!restored.ambient_backdrop);
         assert!(!restored.animations);
+        assert!(restored.sidebar_collapsed);
         assert_eq!(restored.close_behavior, CloseBehavior::Quit);
     }
 
@@ -1145,8 +1213,8 @@ mod tests {
             )
             .unwrap();
 
-        library.set_disliked_at(&sc_first, true, now).unwrap();
-        library.set_disliked_at(&sc_second, true, now + 1).unwrap();
+        library.set_disliked_at(&sc_first, true, false, now).unwrap();
+        library.set_disliked_at(&sc_second, true, false, now + 1).unwrap();
 
         let list = library.disliked_tracks().unwrap();
         assert_eq!(list.len(), 2);

@@ -219,6 +219,18 @@ impl Widget<Message, Theme, Renderer> for Surfaces<'_> {
         let Some(bounds) = layout.bounds().intersection(viewport) else {
             return;
         };
+        let solid_background = |renderer: &mut Renderer, opacity| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    ..renderer::Quad::default()
+                },
+                Color {
+                    a: opacity,
+                    ..style::of(theme).bg
+                },
+            );
+        };
         let backdrop = |renderer: &mut Renderer, opacity| {
             if self.backdrop.is_some() {
                 ambient::draw(
@@ -228,6 +240,8 @@ impl Widget<Message, Theme, Renderer> for Surfaces<'_> {
                     viewport,
                     opacity,
                 );
+            } else {
+                solid_background(renderer, opacity);
             }
         };
         let draw = |renderer: &mut Renderer, scene: Scene, cursor| {
@@ -273,16 +287,7 @@ impl Widget<Message, Theme, Renderer> for Surfaces<'_> {
                 // Fade the foreground into the current backdrop texture.
                 backdrop(renderer, opacity);
             } else {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds,
-                        ..renderer::Quad::default()
-                    },
-                    Color {
-                        a: opacity,
-                        ..style::of(theme).bg
-                    },
-                );
+                solid_background(renderer, opacity);
             }
         });
     }

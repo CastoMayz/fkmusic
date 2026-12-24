@@ -49,6 +49,13 @@ class BridgeError(Exception):
     pass
 
 
+def network_error(error):
+    reason = getattr(error, "reason", error)
+    if isinstance(reason, TimeoutError) or getattr(error, "code", None) == 28:
+        return BridgeError("SoundCloud не ответил вовремя. Повтори попытку позже.")
+    return BridgeError("Не удалось подключиться к SoundCloud. Проверь соединение и повтори попытку.")
+
+
 class HttpResponse:
     def __init__(self, status_code, body):
         self.status_code = status_code
@@ -91,7 +98,7 @@ class HttpClient:
                 )
                 return HttpResponse(response.status_code, response.content)
             except Exception as error:
-                raise BridgeError(f"Сетевая ошибка при обращении к SoundCloud: {error}") from None
+                raise network_error(error) from None
 
         full_url = url
         if params:
@@ -110,7 +117,7 @@ class HttpClient:
             body = error.read() if error.fp else b""
             return HttpResponse(error.code, body)
         except (URLError, TimeoutError, OSError) as error:
-            raise BridgeError(f"Сетевая ошибка при обращении к SoundCloud: {error}") from None
+            raise network_error(error) from None
 
 
 def hi_res_artwork(raw):
@@ -327,10 +334,10 @@ def is_allowed_stream_url(raw):
 
 def parse_oauth_token(raw):
     if not isinstance(raw, str):
-        raise BridgeError("Вставь oauth_token или заголовки из браузера SoundCloud.")
+        raise BridgeError("Скопируй значение oauth_token по инструкции в настройках SoundCloud.")
     text = raw.strip()
     if not text or len(text) > 256 * 1024:
-        raise BridgeError("Вставь oauth_token или заголовки из браузера SoundCloud.")
+        raise BridgeError("Скопируй значение oauth_token по инструкции в настройках SoundCloud.")
     if text.startswith("{"):
         try:
             obj = json.loads(text)
@@ -353,7 +360,7 @@ def parse_oauth_token(raw):
     if OAUTH_TOKEN_PATTERN.fullmatch(text):
         return text
     raise BridgeError(
-        "Не удалось найти oauth_token SoundCloud. Скопируй cookie oauth_token или заголовок Authorization."
+        "Не удалось распознать токен SoundCloud. Скопируй значение oauth_token целиком."
     )
 
 
@@ -383,7 +390,7 @@ class SoundCloudApi:
             if match:
                 self.client_id = match.group(1)
                 return self.client_id
-        raise BridgeError("Не удалось получить client_id SoundCloud.")
+        raise BridgeError("Не удалось подключиться к каталогу SoundCloud. Повтори попытку позже.")
 
     def ensure_client_id(self):
         if not self.client_id:

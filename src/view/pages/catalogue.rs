@@ -1,4 +1,6 @@
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use crate::app::playlists::Action as Playlist;
+use crate::view::widgets::Control;
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Border, ContentFit, Element, Fill};
 
 use crate::{
@@ -26,13 +28,21 @@ use crate::{
 
 pub(in crate::view) fn vk_library(app: &App) -> Element<'_, Message> {
     let music = app.music_view();
+    if music.show_dislikes {
+        return dislikes(app, music.disliked_tracks, music.removing, music.dislike_notice);
+    }
     let services = app.service_status();
     let source = music.source;
     let header = gutter(
         row![
             heading("Моя музыка").width(Fill),
+            Control::Sm
+                .action("Дизлайки")
+                .style(style::secondary_button)
+                .on_press(Message::ShowDislikes(true)),
             source_switch(app, source),
         ]
+        .spacing(12)
         .align_y(Alignment::Center),
     );
     let mut body = column![header].spacing(16).height(Fill);
@@ -88,25 +98,18 @@ pub(in crate::view) fn vk_library(app: &App) -> Element<'_, Message> {
     let c = style::colors(app);
     let page = app.page();
     let play_all = (!tracks.is_empty()).then(|| {
-        button(
-            row![
-                icons::draw_sized(Icon::Play, c.on_accent, 16.),
-                text("Слушать").size(14).color(c.on_accent),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 18])
-        .style(style::primary_button)
-        .on_press(Message::PlayList(page, None))
+        Control::Md
+            .with_icon("Слушать", Icon::Play, c.on_accent)
+            .style(style::primary_button)
+            .on_press(Message::PlayList(page, None))
     });
 
-    body = body.push(
+    body = body.push(gutter(
         row![
             play_all,
             connected.then(|| {
-                button("Обновить")
-                    .padding([8, 16])
+                Control::Md
+                    .action("Обновить")
                     .style(style::secondary_button)
                     .on_press_maybe((!busy).then(|| load(0)))
             }),
@@ -120,7 +123,7 @@ pub(in crate::view) fn vk_library(app: &App) -> Element<'_, Message> {
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-    );
+    ));
 
     if let Some(error) = error {
         body = body.push(gutter(text(error).size(14).color(c.error)));
@@ -131,25 +134,6 @@ pub(in crate::view) fn vk_library(app: &App) -> Element<'_, Message> {
             .enumerate()
             .map(|(index, track)| track_row(app, track, index, None));
         body = body.push(track_list(page, column(rows).spacing(6)));
-        if connected && let Some(offset) = next_offset {
-            body = body.push(
-                container(
-                    button(if busy {
-                        "Загрузка…"
-                    } else {
-                        "Загрузить ещё"
-                    })
-                    .padding([9, 18])
-                    .style(style::secondary_button)
-                    .on_press_maybe((!busy).then(|| load(offset))),
-                )
-                .padding(iced::Padding {
-                    right: style::SCROLL_GUTTER,
-                    bottom: 14.,
-                    ..Default::default()
-                }),
-            );
-        }
     } else if loaded {
         body = body.push(gutter(empty(if next_offset.is_none() {
             "Сохранённых треков пока нет"
@@ -158,6 +142,25 @@ pub(in crate::view) fn vk_library(app: &App) -> Element<'_, Message> {
         })));
     } else if busy {
         body = body.push(gutter(loading_box("Загружаем сохранённые треки…")));
+    }
+    if connected && let Some(offset) = next_offset {
+        body = body.push(
+            container(
+                Control::Md
+                    .action(if busy {
+                        "Загрузка…"
+                    } else {
+                        "Загрузить ещё"
+                    })
+                    .style(style::secondary_button)
+                    .on_press_maybe((!busy).then(|| load(offset))),
+            )
+            .padding(iced::Padding {
+                right: style::SCROLL_GUTTER,
+                bottom: 14.,
+                ..Default::default()
+            }),
+        );
     }
     body.into()
 }
@@ -238,46 +241,43 @@ pub(in crate::view) fn vk_playlists(app: &App) -> Element<'_, Message> {
     let create = editable
         && !playlists.remote_name.trim().is_empty()
         && playlists.remote_name.trim().chars().count() <= 150;
-    let name = text_input("Новый плейлист", playlists.remote_name)
-        .style(style::input_style)
-        .padding(9)
+    let name = Control::Md
+        .input("Новый плейлист", playlists.remote_name)
         .width(220)
-        .on_input_maybe(editable.then_some(Message::RemotePlaylistName))
-        .on_submit_maybe(create.then_some(Message::CreateRemotePlaylist));
-    body = body.push(
+        .on_input_maybe(editable.then_some(|value| Message::Playlist(Playlist::RemoteName(value))))
+        .on_submit_maybe(create.then_some(Message::Playlist(Playlist::CreateRemote)));
+    body = body.push(gutter(
         row![
             name,
-            button("Создать")
-                .padding([8, 16])
+            Control::Md
+                .action("Создать")
                 .style(style::primary_button)
-                .on_press_maybe(create.then_some(Message::CreateRemotePlaylist)),
-            button("Обновить")
-                .padding([8, 16])
+                .on_press_maybe(create.then_some(Message::Playlist(Playlist::CreateRemote))),
+            Control::Md
+                .action("Обновить")
                 .style(style::secondary_button)
                 .on_press_maybe((!busy).then_some(refresh)),
-            total.map(|total| text(format!("Плейлистов: {total}"))
-                .size(13)
-                .color(c.muted)),
+            total.map(|total| text(format!("Плейлистов: {total}")).size(13).color(c.muted)),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-    );
+    ));
     if let Some(track) = playlists.remote_track
         && track.platform() == platform
     {
-        body = body.push(
+        body = body.push(gutter(
             row![
                 text(format!("Добавить в плейлист · {}", track.title())).size(14),
-                button("Отмена")
-                    .padding([6, 12])
+                Control::Sm
+                    .action("Отмена")
                     .style(style::secondary_button)
                     .on_press_maybe(
-                        (!playlists.remote_busy).then_some(Message::CancelRemotePlaylist)
+                        (!playlists.remote_busy).then_some(Message::Playlist(Playlist::CancelRemote))
                     ),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-        );
+        ));
     }
     if let Some(error) = error {
         body = body.push(gutter(text(error).size(14).color(c.error)));
@@ -310,24 +310,17 @@ fn fk_music_body<'a>(
         || (services.soundcloud_connected && music.sc_loading);
 
     let play_all = (!music.fk_tracks.is_empty()).then(|| {
-        button(
-            row![
-                icons::draw_sized(Icon::Play, c.on_accent, 16.),
-                text("Слушать").size(14).color(c.on_accent),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 18])
-        .style(style::primary_button)
-        .on_press(Message::PlayList(page, None))
+        Control::Md
+            .with_icon("Слушать", Icon::Play, c.on_accent)
+            .style(style::primary_button)
+            .on_press(Message::PlayList(page, None))
     });
 
-    body = body.push(
+    body = body.push(gutter(
         row![
             play_all,
-            button("Обновить")
-                .padding([8, 16])
+            Control::Md
+                .action("Обновить")
                 .style(style::secondary_button)
                 .on_press_maybe((!any_loading).then_some(Message::RefreshFkMusic)),
             text(tracks_count_label(music.fk_tracks.len() as u32))
@@ -337,7 +330,7 @@ fn fk_music_body<'a>(
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-    );
+    ));
 
     for error in [
         services.vk_has_library.then_some(music.vk_error).flatten(),
@@ -390,20 +383,19 @@ fn fk_playlists_body<'a>(
         + usize::from(services.youtube_connected) * playlists.yt_items.len()
         + usize::from(services.soundcloud_connected) * playlists.sc_items.len();
 
-    body = body.push(
+    body = body.push(gutter(
         row![
-            text_input("Новый плейлист fk", library.new_playlist_name)
-                .on_input(Message::PlaylistName)
-                .on_submit_maybe(can_create.then_some(Message::CreatePlaylist))
-                .style(style::input_style)
-                .padding(9)
+            Control::Md
+                .input("Новый плейлист fk", library.new_playlist_name)
+                .on_input(|value| Message::Playlist(Playlist::LocalName(value)))
+                .on_submit_maybe(can_create.then_some(Message::Playlist(Playlist::CreateLocal)))
                 .width(220),
-            button("Создать")
-                .padding([8, 16])
+            Control::Md
+                .action("Создать")
                 .style(style::primary_button)
-                .on_press_maybe(can_create.then_some(Message::CreatePlaylist)),
-            button("Обновить")
-                .padding([8, 16])
+                .on_press_maybe(can_create.then_some(Message::Playlist(Playlist::CreateLocal))),
+            Control::Md
+                .action("Обновить")
                 .style(style::secondary_button)
                 .on_press_maybe((!any_loading).then_some(Message::RefreshFkPlaylists)),
             text(format!("Плейлистов: {total_count}"))
@@ -412,22 +404,22 @@ fn fk_playlists_body<'a>(
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-    );
+    ));
 
     if let Some(track) = playlists.remote_track {
-        body = body.push(
+        body = body.push(gutter(
             row![
                 text(format!("Добавить в плейлист · {}", track.title())).size(14),
-                button("Отмена")
-                    .padding([6, 12])
+                Control::Sm
+                    .action("Отмена")
                     .style(style::secondary_button)
                     .on_press_maybe(
-                        (!playlists.remote_busy).then_some(Message::CancelRemotePlaylist)
+                        (!playlists.remote_busy).then_some(Message::Playlist(Playlist::CancelRemote))
                     ),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-        );
+        ));
         let mut sections = column![].spacing(22).width(Fill);
         if library.available && !library.playlists.is_empty() {
             let local_cards = library.playlists.iter().map(|(id, name)| {
@@ -462,15 +454,11 @@ fn fk_playlists_body<'a>(
         }
         return body
             .push(
-                scrollable(sections.padding(iced::Padding {
-                    right: style::SCROLL_GUTTER,
-                    bottom: 20.,
-                    ..Default::default()
-                }))
-                .direction(style::vertical_scrollbar())
-                .style(style::scroll_style)
-                .id(track_list_id(app.page()))
-                .height(Fill),
+                scrollable(sections.padding(style::scroll_padding()))
+                    .direction(style::vertical_scrollbar())
+                    .style(style::scroll_style)
+                    .id(track_list_id(app.page()))
+                    .height(Fill),
             )
             .into();
     }
@@ -538,18 +526,14 @@ fn fk_playlists_body<'a>(
 
     let page = app.page();
     body.push(
-        scrollable(sections.padding(iced::Padding {
-            right: style::SCROLL_GUTTER,
-            bottom: 20.,
-            ..Default::default()
-        }))
-        .direction(style::vertical_scrollbar())
-        .style(style::scroll_style)
-        .id(track_list_id(page))
-        .on_scroll(move |viewport| {
-            Message::TrackScroll(page, viewport.absolute_offset().y, viewport.bounds().height)
-        })
-        .height(Fill),
+        scrollable(sections.padding(style::scroll_padding()))
+            .direction(style::vertical_scrollbar())
+            .style(style::scroll_style)
+            .id(track_list_id(page))
+            .on_scroll(move |viewport| {
+                Message::TrackScroll(page, viewport.absolute_offset().y, viewport.bounds().height)
+            })
+            .height(Fill),
     )
     .into()
 }
@@ -595,14 +579,14 @@ fn remote_playlist_section<'a>(
 
 fn more_button<'a>(busy: bool, action: Catalogue) -> Element<'a, Message> {
     container(
-        button(if busy {
-            "Загрузка…"
-        } else {
-            "Загрузить ещё"
-        })
-        .padding([9, 18])
-        .style(style::secondary_button)
-        .on_press_maybe((!busy).then_some(Message::Catalogue(action))),
+        Control::Md
+            .action(if busy {
+                "Загрузка…"
+            } else {
+                "Загрузить ещё"
+            })
+            .style(style::secondary_button)
+            .on_press_maybe((!busy).then_some(Message::Catalogue(action))),
     )
     .padding(iced::Padding {
         right: style::SCROLL_GUTTER,
@@ -643,11 +627,7 @@ fn playlist_grid<'a>(app: &App, items: &'a [VkPlaylist]) -> Element<'a, Message>
             .vertical_spacing(PLAYLIST_CARD_SPACING)
     ]
     .width(Fill)
-    .padding(iced::Padding {
-        right: style::SCROLL_GUTTER,
-        bottom: 20.,
-        ..Default::default()
-    });
+    .padding(style::scroll_padding());
     scrollable(grid)
         .direction(style::vertical_scrollbar())
         .style(style::scroll_style)
@@ -779,7 +759,7 @@ pub(super) fn playlist_grid_card<'a>(app: &App, playlist: &'a VkPlaylist) -> Ele
         .spacing(10),
     )
     .width(PLAYLIST_CARD_WIDTH)
-    .padding(12)
+    .padding(style::CARD_PADDING)
     .style(style::card_button)
     .on_press(Message::Catalogue(Catalogue::Open(Target::Playlist(
         playlist.clone(),
@@ -848,9 +828,9 @@ fn playlist_picker_card<'a>(
         .spacing(10),
     )
     .width(PLAYLIST_CARD_WIDTH)
-    .padding(12)
+    .padding(style::CARD_PADDING)
     .style(style::card_button)
-    .on_press_maybe((!busy).then(|| Message::AddRemotePlaylist(playlist.clone())))
+    .on_press_maybe((!busy).then(|| Message::Playlist(Playlist::AddRemote(playlist.clone()))))
     .into()
 }
 
@@ -914,24 +894,15 @@ pub(in crate::view) fn vk_detail_view<'a>(
 ) -> Element<'a, Message> {
     let c = style::colors(app);
     let services = app.service_status();
-    if !services.vk_has_library
-        && !detail.is_some_and(|detail| !detail.target.platform().is_vk())
-    {
+    if !services.vk_has_library && !detail.is_some_and(|detail| !detail.target.platform().is_vk()) {
         return gutter(vk_catalogue_login(app));
     }
-    let mut body = column![
-        button(
-            row![
-                icons::draw_sized(Icon::Back, c.paper, 16.),
-                text("Назад").size(14).color(c.paper),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 12])
-        .style(style::secondary_button)
-        .on_press(Message::Catalogue(Catalogue::Back)),
-    ]
+    let mut body = column![gutter(
+        Control::Sm
+            .with_icon("Назад", Icon::Back, c.paper)
+            .style(style::secondary_button)
+            .on_press(Message::Catalogue(Catalogue::Back)),
+    )]
     .spacing(14)
     .height(Fill);
 
@@ -987,8 +958,8 @@ pub(in crate::view) fn vk_detail_view<'a>(
                 rename_value,
                 deleting,
                 playlists.remote_busy,
-                Message::StartRenameRemotePlaylist(playlist.clone()),
-                Message::StartDeleteRemotePlaylist(playlist.clone()),
+                Message::Playlist(Playlist::StartRenameRemote(playlist.clone())),
+                Message::Playlist(Playlist::StartDeleteRemote(playlist.clone())),
             ));
         }
     }
@@ -999,7 +970,7 @@ pub(in crate::view) fn vk_detail_view<'a>(
                 .spacing(18)
                 .align_y(Alignment::Center),
         )
-        .padding(16)
+        .padding(style::PANEL_PADDING)
         .width(Fill)
         .style(style::panel),
     ));
@@ -1026,8 +997,8 @@ fn artist_overview<'a>(
         body = body.push(
             column![
                 text(error).size(14).color(c.error),
-                button("Повторить")
-                    .padding([8, 16])
+                Control::Md
+                    .action("Повторить")
                     .style(style::secondary_button)
                     .on_press(Message::Catalogue(Catalogue::LoadDetail)),
             ]
@@ -1044,14 +1015,14 @@ fn artist_overview<'a>(
             .align_y(Alignment::Center);
         if detail.has_more_popular() {
             tracks_head = tracks_head.push(
-                button(if detail.popular_expanded {
-                    "Свернуть"
-                } else {
-                    "Ещё"
-                })
-                .padding([6, 14])
-                .style(style::secondary_button)
-                .on_press(Message::Catalogue(Catalogue::ExpandPopular)),
+                Control::Sm
+                    .action(if detail.popular_expanded {
+                        "Свернуть"
+                    } else {
+                        "Ещё"
+                    })
+                    .style(style::secondary_button)
+                    .on_press(Message::Catalogue(Catalogue::ExpandPopular)),
             );
         }
         let tracks = detail.popular_tracks();
@@ -1088,7 +1059,7 @@ fn artist_overview<'a>(
                     ]
                     .spacing(8),
                 )
-                .padding(18)
+                .padding(style::PANEL_PADDING)
                 .width(Fill)
                 .style(style::panel),
             );
@@ -1097,18 +1068,13 @@ fn artist_overview<'a>(
         body = body.push(loading_box("Загружаем страницу исполнителя…"));
     }
 
-    scrollable(body.padding(iced::Padding {
-        left: 2.,
-        right: style::SCROLL_GUTTER,
-        bottom: 20.,
-        ..Default::default()
-    }))
-    .direction(style::vertical_scrollbar())
-    .style(style::scroll_style)
-    .on_scroll(|viewport| Message::Catalogue(Catalogue::ArtistScroll(viewport.absolute_offset().y)))
-    .id(track_list_id(app.page()))
-    .height(Fill)
-    .into()
+    scrollable(body.padding(style::scroll_padding()))
+        .direction(style::vertical_scrollbar())
+        .style(style::scroll_style)
+        .on_scroll(|viewport| Message::Catalogue(Catalogue::ArtistScroll(viewport.absolute_offset().y)))
+        .id(track_list_id(app.page()))
+        .height(Fill)
+        .into()
 }
 
 pub(in crate::view) fn artist_hero<'a>(
@@ -1139,23 +1105,16 @@ pub(in crate::view) fn artist_hero<'a>(
     let mut actions = row![].spacing(10).align_y(Alignment::Center);
     if can_listen {
         actions = actions.push(
-            button(
-                row![
-                    icons::draw_sized(Icon::Play, c.on_accent, 16.),
-                    text("Слушать").size(14).color(c.on_accent),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 20])
-            .style(style::primary_button)
-            .on_press(Message::PlayList(app.page(), None)),
+            Control::Md
+                .with_icon("Слушать", Icon::Play, c.on_accent)
+                .style(style::primary_button)
+                .on_press(Message::PlayList(app.page(), None)),
         );
     }
     if artist.id.is_some() {
         actions = actions.push(
-            button("Все треки")
-                .padding([9, 18])
+            Control::Md
+                .action("Все треки")
                 .style(style::secondary_button)
                 .on_press(Message::Catalogue(Catalogue::Open(Target::ArtistTracks(
                     artist.clone(),
@@ -1180,7 +1139,7 @@ pub(in crate::view) fn artist_hero<'a>(
     if let Some((handle, width, height)) = wide_cover {
         // Wide VK artist headers render completely unobstructed without any overlay or text scrim.
         let aspect = (width as f32 / height.max(1) as f32).max(1.);
-        let avail_width = (app.window_size().width - 298.).clamp(320., 1160.);
+        let avail_width = (app.page_size().width - 8.).clamp(320., 1160.);
         let banner_height = (avail_width / aspect).clamp(140., 310.);
         let banner = container(animate::fade_image(
             handle,
@@ -1283,7 +1242,7 @@ pub(in crate::view) fn artist_hero<'a>(
             .spacing(22)
             .align_y(Alignment::Center),
     )
-    .padding(20)
+    .padding(style::PANEL_PADDING)
     .width(Fill)
     .style(style::panel)
     .into()
@@ -1322,7 +1281,7 @@ fn artist_playlist_card<'a>(app: &App, playlist: &'a VkPlaylist) -> Element<'a, 
         .spacing(10),
     )
     .width(PLAYLIST_CARD_WIDTH)
-    .padding(12)
+    .padding(style::CARD_PADDING)
     .style(style::card_button)
     .on_press(Message::Catalogue(Catalogue::Open(Target::Playlist(
         playlist.clone(),
@@ -1351,22 +1310,20 @@ fn detail_tracks<'a>(app: &App, detail: &'a Detail) -> Element<'a, Message> {
             })));
         }
         if detail.error.is_some() && detail.tracks.is_none() {
-            body = body.push(
-                button("Повторить")
-                    .padding([8, 16])
+            body = body.push(gutter(
+                Control::Md
+                    .action("Повторить")
                     .style(style::secondary_button)
                     .on_press(Message::Catalogue(Catalogue::LoadDetail)),
-            );
+            ));
         }
     } else {
-        body = body.push(if detail.pending_play.is_some() {
+        body = body.push(gutter(if detail.pending_play.is_some() {
             row![
                 animate::pulse_dots(c.accent),
-                text("Загружаем очередь плейлиста…")
-                    .size(13)
-                    .color(c.muted),
-                button("Отменить")
-                    .padding([7, 14])
+                text("Загружаем очередь плейлиста…").size(13).color(c.muted),
+                Control::Sm
+                    .action("Отменить")
                     .style(style::secondary_button)
                     .on_press(Message::Catalogue(Catalogue::CancelPlay)),
             ]
@@ -1374,19 +1331,12 @@ fn detail_tracks<'a>(app: &App, detail: &'a Detail) -> Element<'a, Message> {
             .align_y(Alignment::Center)
         } else {
             row![
-                button(
-                    row![
-                        icons::draw_sized(Icon::Play, c.on_accent, 16.),
-                        text("Слушать").size(14).color(c.on_accent),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .padding([9, 20])
-                .style(style::primary_button)
-                .on_press(Message::PlayList(page, None)),
+                Control::Md
+                    .with_icon("Слушать", Icon::Play, c.on_accent)
+                    .style(style::primary_button)
+                    .on_press(Message::PlayList(page, None)),
             ]
-        });
+        }));
         let editable_playlist = match &detail.target {
             Target::Playlist(playlist) if app.can_edit_remote_playlist(playlist) => Some(playlist),
             _ => None,
@@ -1398,7 +1348,7 @@ fn detail_tracks<'a>(app: &App, detail: &'a Detail) -> Element<'a, Message> {
                     (
                         "Убрать из плейлиста",
                         (!remote_busy)
-                            .then(|| Message::RemoveRemoteTrack(playlist.clone(), track.clone())),
+                            .then(|| Message::Playlist(Playlist::RemoveRemoteTrack(playlist.clone(), track.clone()))),
                     )
                 });
                 track_row(app, track, index, remove)
@@ -1410,4 +1360,54 @@ fn detail_tracks<'a>(app: &App, detail: &'a Detail) -> Element<'a, Message> {
         body = body.push(more_button(busy, Catalogue::Tracks(offset)));
     }
     body.into()
+}
+
+fn dislikes<'a>(
+    app: &'a App,
+    entries: &'a [crate::model::DislikedTrack],
+    removing: bool,
+    notice: Option<&'static str>,
+) -> Element<'a, Message> {
+    let c = style::colors(app);
+    let header = row![
+        Control::Sm
+            .action("Моя музыка")
+            .style(style::secondary_button)
+            .on_press(Message::ShowDislikes(false)),
+        heading("Дизлайки"),
+        text(entries.len().to_string())
+            .size(14)
+            .color(c.muted)
+            .width(Fill),
+        (!entries.is_empty()).then(|| Control::Sm
+            .action(if removing {
+                "Снимаем…"
+            } else {
+                "Снять все"
+            })
+            .style(style::secondary_button)
+            .on_press_maybe((!removing).then_some(Message::ClearDislikes))),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let rows = entries.iter().enumerate().map(|(index, entry)| {
+        track_row(app, &entry.track, index, None)
+    });
+    column![
+        gutter(header),
+        gutter(
+            text(if entries.is_empty() {
+                "Пока нет дизлайков"
+            } else {
+                "Эти треки пропускаются в волнах"
+            })
+            .size(13)
+            .color(c.muted),
+        ),
+        notice.map(|msg| gutter(text(msg).size(13).color(c.error))),
+        track_list(app.page(), column(rows).spacing(6))
+    ]
+    .spacing(16)
+    .height(Fill)
+    .into()
 }

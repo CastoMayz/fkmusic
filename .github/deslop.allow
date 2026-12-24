@@ -1,0 +1,3 @@
+# The domain facade deliberately exposes Track, platform, settings and other
+# pure types to services and UI. Cycles and field leaks remain errors here.
+shallow-module fkmusic::model

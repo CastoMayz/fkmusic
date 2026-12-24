@@ -19,19 +19,21 @@ use rodio::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
-    sync::mpsc,
     time::{Instant, timeout, timeout_at},
 };
 use url::Url;
 
 mod meter;
+mod pcm;
+#[cfg(target_os = "linux")]
+mod pulse;
 
 pub use meter::{AudioMeter, BANDS};
+use pcm::{BufferedPcm, PcmBuffer};
 
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const CHUNK_BYTES: usize = 8192;
-const QUEUE_CHUNKS: usize = 48;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(6);
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -39,7 +41,7 @@ const MAX_RECOVERIES: usize = 2;
 
 #[derive(Default)]
 pub struct StreamState {
-    samples: AtomicU64,
+    pcm: Arc<PcmBuffer>,
     format: RwLock<Option<StreamFormat>>,
     waiting_for_audio: AtomicBool,
     trying_fallback: AtomicBool,
@@ -85,7 +87,7 @@ impl StreamState {
     }
 
     pub fn started(&self) -> bool {
-        self.samples.load(Ordering::Relaxed) > 0
+        self.pcm.started()
     }
 
     pub fn recovering(&self) -> bool {
@@ -93,18 +95,16 @@ impl StreamState {
     }
 
     pub fn buffering(&self) -> bool {
-        self.ready_ms.load(Ordering::Relaxed) == 0 || self.recovering()
+        self.ready_ms.load(Ordering::Relaxed) == 0 || (self.recovering() && !self.pcm.has_audio())
     }
 
     pub fn starting_label(&self) -> &'static str {
-        if self.waiting_for_audio.load(Ordering::Relaxed) {
-            if self.trying_fallback.load(Ordering::Relaxed) {
-                "Пробуем запасной аудиопоток…"
-            } else {
-                "Ждём начало аудиопотока…"
-            }
+        if self.waiting_for_audio.load(Ordering::Relaxed)
+            && self.trying_fallback.load(Ordering::Relaxed)
+        {
+            "Пробуем ещё раз…"
         } else {
-            "Получаем адрес трека…"
+            "Загружаем трек…"
         }
     }
 
@@ -129,10 +129,22 @@ pub struct Audio {
     duration: Duration,
     offset: Duration,
     stream: Option<Arc<StreamState>>,
+    stream_error: Option<String>,
     meter: Arc<AudioMeter>,
 }
 
-pub fn output_devices() -> Vec<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub id: String,
+    pub label: String,
+    pub system_default: bool,
+}
+
+pub fn output_devices() -> Vec<OutputDevice> {
+    #[cfg(target_os = "linux")]
+    if let Some(outputs) = pulse::devices() {
+        return outputs;
+    }
     let host = cpal::default_host();
     let Ok(devices) = host.output_devices() else {
         return Vec::new();
@@ -140,6 +152,13 @@ pub fn output_devices() -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
     for device in devices {
+        #[cfg(target_os = "linux")]
+        if !device
+            .id()
+            .is_ok_and(|id| id.1.starts_with("hw:") || id.1.starts_with("plughw:"))
+        {
+            continue;
+        }
         if device.default_output_config().is_err() {
             continue;
         }
@@ -150,12 +169,20 @@ pub fn output_devices() -> Vec<String> {
         if name.is_empty() || name.eq_ignore_ascii_case("null") || !seen.insert(name.clone()) {
             continue;
         }
-        names.push(name);
+        names.push(OutputDevice {
+            id: name.clone(),
+            label: name,
+            system_default: false,
+        });
     }
     names
 }
 
 fn open_output(device_name: Option<&str>) -> Result<MixerDeviceSink, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(target) = device_name.and_then(|id| id.strip_prefix("pulse:")) {
+        return pulse::open(target).or_else(|_| open_output(None));
+    }
     if let Some(target) = device_name
         && let Ok(devices) = cpal::default_host().output_devices()
     {
@@ -203,16 +230,9 @@ impl Audio {
         output: Option<MixerDeviceSink>,
         device_name: Option<&str>,
     ) -> Result<(Self, StreamInput), String> {
-        let (sender, receiver) = mpsc::channel(QUEUE_CHUNKS);
         let state = Arc::new(StreamState::default());
-        let receiver = BufferedPcm {
-            receiver,
-            samples: Vec::new().into_iter(),
-            state: state.clone(),
-            side: 0,
-        };
         let audio = Self::new(
-            receiver,
+            BufferedPcm::new(state.pcm.clone()),
             duration,
             volume,
             offset,
@@ -220,7 +240,7 @@ impl Audio {
             output,
             device_name,
         )?;
-        Ok((audio, StreamInput { sender, state }))
+        Ok((audio, StreamInput { state }))
     }
 
     fn new(
@@ -246,6 +266,7 @@ impl Audio {
             duration,
             offset,
             stream,
+            stream_error: None,
             meter,
         })
     }
@@ -253,8 +274,37 @@ impl Audio {
     pub fn position(&self) -> Duration {
         self.stream.as_ref().map_or_else(
             || self.offset + self.player.get_pos(),
-            |state| self.offset + sample_time(state.samples.load(Ordering::Relaxed)),
+            |state| self.offset + sample_time(state.pcm.position()),
         )
+    }
+
+    pub fn seek_buffered(&self, position: Duration) -> bool {
+        let target = position.min(self.duration.saturating_sub(Duration::from_millis(100)));
+        let Some(relative) = target.checked_sub(self.offset) else {
+            return false;
+        };
+        let frames = (relative.as_secs_f64() * f64::from(RATE)).round() as u64;
+        self.stream
+            .as_ref()
+            .is_some_and(|stream| stream.pcm.seek(frames.saturating_mul(u64::from(CHANNELS))))
+    }
+
+    pub fn defer_stream_error(&mut self, error: String) -> Result<(), String> {
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.pcm.has_audio())
+        {
+            self.stream_error = Some(error);
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Report a deferred failure only after all buffered frames have played.
+    pub fn completion(&mut self) -> Option<Result<(), String>> {
+        self.finished().then(|| self.stream_error.take().map_or(Ok(()), Err))
     }
 
     pub fn remaining(&self) -> Duration {
@@ -262,7 +312,9 @@ impl Audio {
     }
 
     pub fn buffering(&self) -> bool {
-        self.stream.as_ref().is_some_and(|stream| stream.buffering())
+        self.stream
+            .as_ref()
+            .is_some_and(|stream| stream.buffering())
     }
 
     pub fn stream_started(&self) -> bool {
@@ -271,7 +323,9 @@ impl Audio {
 
     pub fn status_label(&self) -> String {
         match &self.stream {
-            Some(stream) if stream.recovering() => "Восстанавливаем аудиопоток…".into(),
+            Some(stream) if stream.buffering() && stream.recovering() => {
+                "Возобновляем воспроизведение…".into()
+            }
             Some(stream) if !stream.buffering() => stream
                 .format()
                 .map_or_else(|| "Поток".into(), |format| format.label()),
@@ -325,52 +379,14 @@ impl Audio {
     }
 }
 
-struct BufferedPcm {
-    receiver: mpsc::Receiver<Vec<f32>>,
-    samples: std::vec::IntoIter<f32>,
-    state: Arc<StreamState>,
-    side: u16,
-}
-
-impl Iterator for BufferedPcm {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        // Start new chunks on a stereo frame boundary, including after an underrun.
-        if self.samples.len() == 0 && self.side == 0 {
-            match self.receiver.try_recv() {
-                Ok(samples) => self.samples = samples.into_iter(),
-                Err(mpsc::error::TryRecvError::Disconnected) => return None,
-                Err(mpsc::error::TryRecvError::Empty) => {}
-            }
-        }
-        self.side = (self.side + 1) % CHANNELS;
-        let sample = self.samples.next();
-        if sample.is_some() {
-            self.state.samples.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(sample.unwrap_or(0.))
-    }
-}
-
-impl Source for BufferedPcm {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-    fn channels(&self) -> rodio::ChannelCount {
-        std::num::NonZeroU16::new(CHANNELS).expect("nonzero constant")
-    }
-    fn sample_rate(&self) -> rodio::SampleRate {
-        std::num::NonZeroU32::new(RATE).expect("nonzero constant")
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
 pub struct StreamInput {
-    sender: mpsc::Sender<Vec<f32>>,
     state: Arc<StreamState>,
+}
+
+impl Drop for StreamInput {
+    fn drop(&mut self) {
+        self.state.pcm.close();
+    }
 }
 
 fn sample_time(samples: u64) -> Duration {
@@ -585,10 +601,11 @@ impl StreamInput {
             let complete = total - total % 8;
             if complete > 0 {
                 let (samples, _) = buffer[..complete].as_chunks::<4>();
-                let samples = samples.iter().copied().map(f32::from_le_bytes).collect();
-                if self.sender.send(samples).await.is_err() {
-                    return Ok(());
+                let mut decoded = [0.; CHUNK_BYTES / size_of::<f32>()];
+                for (out, bytes) in decoded.iter_mut().zip(samples) {
+                    *out = f32::from_le_bytes(*bytes);
                 }
+                self.state.pcm.write(&decoded[..samples.len()]).await;
                 if progress.sent == before {
                     on_ready();
                     self.state.recovering.store(false, Ordering::Relaxed);

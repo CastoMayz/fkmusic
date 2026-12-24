@@ -11,11 +11,11 @@ use iced::{
     alignment, window,
 };
 
-use super::animate::{FRAME_60FPS, eased_progress};
+use super::animate::eased_progress;
+use iced::window::RedrawRequest;
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 
-const FRAME_SOFTWARE: Duration = Duration::from_millis(33);
 const OVERFLOW_EPSILON: f32 = 1.0;
 const END_PADDING: f32 = 2.0;
 
@@ -168,8 +168,12 @@ struct MarqueeState {
     paragraph: Option<Paragraph>,
     text_width: f32,
     line_height: f32,
+    motion: Motion,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::view) struct Motion {
     started: Option<Instant>,
-    next_frame: Option<Instant>,
     offset: f32,
     alpha: f32,
 }
@@ -183,8 +187,15 @@ impl Default for MarqueeState {
             paragraph: None,
             text_width: 0.0,
             line_height: 0.0,
+            motion: Motion::default(),
+        }
+    }
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
             started: None,
-            next_frame: None,
             offset: 0.0,
             alpha: 1.0,
         }
@@ -224,27 +235,33 @@ impl MarqueeState {
     }
 
     fn reset_motion(&mut self) {
-        self.started = None;
-        self.next_frame = None;
-        self.offset = 0.0;
-        self.alpha = 1.0;
+        self.motion = Motion::default();
     }
 
     fn overflow(&self, available_width: f32) -> f32 {
         (self.text_width - available_width).max(0.0)
     }
 
-    fn advance(
+    fn advance(&mut self, available_width: f32, animate: bool, now: Instant) -> RedrawRequest {
+        self.motion
+            .advance(self.overflow(available_width), animate, now)
+    }
+}
+
+impl Motion {
+    pub(in crate::view) fn frame(&self) -> (f32, f32) {
+        (self.offset, self.alpha)
+    }
+
+    pub(in crate::view) fn advance(
         &mut self,
-        available_width: f32,
+        overflow: f32,
         animate: bool,
-        gpu: bool,
         now: Instant,
-    ) -> Option<Instant> {
-        let overflow = self.overflow(available_width);
+    ) -> RedrawRequest {
         if !animate || overflow <= OVERFLOW_EPSILON {
-            self.reset_motion();
-            return None;
+            *self = Self::default();
+            return RedrawRequest::Wait;
         }
 
         let distance = overflow + END_PADDING;
@@ -254,23 +271,12 @@ impl MarqueeState {
         self.offset = sample.offset;
         self.alpha = sample.alpha;
 
-        let min_step = Duration::from_millis(1);
-        let target = match sample.phase {
+        match sample.phase {
             Phase::StartPause | Phase::EndPause | Phase::ResetPause => {
-                now + sample.remaining_in_phase.max(min_step)
+                RedrawRequest::At(now + sample.remaining_in_phase)
             }
-            Phase::Scroll | Phase::FadeOut | Phase::FadeIn => {
-                let interval = if gpu { FRAME_60FPS } else { FRAME_SOFTWARE };
-                let step = interval.min(sample.remaining_in_phase).max(min_step);
-                let candidate = now + step;
-                match self.next_frame {
-                    Some(scheduled) if scheduled > now && scheduled <= candidate => scheduled,
-                    _ => candidate,
-                }
-            }
-        };
-        self.next_frame = Some(target);
-        Some(target)
+            Phase::Scroll | Phase::FadeOut | Phase::FadeIn => RedrawRequest::NextFrame,
+        }
     }
 }
 
@@ -287,12 +293,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Marquee<'_> {
         Size::new(Length::Fill, Length::Shrink)
     }
 
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        _: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
+    fn layout(&mut self, tree: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<MarqueeState>();
         state.sync(self.content, self.size, self.font);
         let size = limits.resolve(
@@ -312,7 +313,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Marquee<'_> {
         event: &Event,
         layout: Layout<'_>,
         _: mouse::Cursor,
-        renderer: &Renderer,
+        _: &Renderer,
         _: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
@@ -326,14 +327,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Marquee<'_> {
             state.reset_motion();
             return;
         }
-        if let Some(next) = state.advance(
-            bounds.width,
-            self.animate,
-            matches!(renderer, Renderer::Primary(_)),
-            *now,
-        ) {
-            shell.request_redraw_at(next);
-        }
+        shell.request_redraw_at(state.advance(bounds.width, self.animate, *now));
     }
 
     fn draw(
@@ -357,8 +351,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Marquee<'_> {
         let overflow = state.overflow(bounds.width);
         let (offset, alpha) = if self.animate && overflow > OVERFLOW_EPSILON {
             (
-                state.offset.clamp(0.0, overflow + END_PADDING),
-                state.alpha.clamp(0.0, 1.0),
+                state.motion.offset.clamp(0.0, overflow + END_PADDING),
+                state.motion.alpha.clamp(0.0, 1.0),
             )
         } else {
             (0.0, 1.0)
@@ -396,15 +390,15 @@ mod tests {
             ..Default::default()
         };
         let now = Instant::now();
-        assert!(state.advance(160.0, true, true, now).is_none());
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
-        assert!(state.started.is_none());
+        assert_eq!(state.advance(160.0, true, now), RedrawRequest::Wait);
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
+        assert!(state.motion.started.is_none());
 
         // Within epsilon also stays stationary.
-        assert!(state.advance(119.5, true, true, now).is_none());
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
+        assert_eq!(state.advance(119.5, true, now), RedrawRequest::Wait);
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
     }
 
     #[test]
@@ -419,55 +413,60 @@ mod tests {
         let t0 = Instant::now();
 
         // 1. Initial pause at start: offset 0, alpha 1, single redraw at end of pause.
-        let next = state.advance(available, true, true, t0).unwrap();
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
-        assert_eq!(next, t0 + START_PAUSE);
+        let next = state.advance(available, true, t0);
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
+        assert_eq!(next, RedrawRequest::At(t0 + START_PAUSE));
 
         // 2. Halfway through scrolling: offset advances smoothly, alpha stays 1.
         let mid_scroll = t0 + START_PAUSE + scroll_dur / 2;
-        let next = state.advance(available, true, true, mid_scroll).unwrap();
-        assert!(state.offset > 0.0 && state.offset < distance);
-        assert_eq!(state.alpha, 1.0);
-        assert_eq!(next, mid_scroll + FRAME_60FPS);
-
-        // Mid-frame redraw keeps the scheduled deadline instead of pushing it out.
-        let half_frame = mid_scroll + FRAME_60FPS / 2;
-        let kept = state.advance(available, true, true, half_frame).unwrap();
-        assert_eq!(kept, next);
+        let next = state.advance(available, true, mid_scroll);
+        assert!(state.motion.offset > 0.0 && state.motion.offset < distance);
+        assert_eq!(state.motion.alpha, 1.0);
+        assert_eq!(next, RedrawRequest::NextFrame);
+        let offset = state.motion.offset;
+        let next = state.advance(available, true, mid_scroll + Duration::from_millis(5));
+        assert_eq!(next, RedrawRequest::NextFrame);
+        assert!(state.motion.offset > offset);
 
         // 3. End pause: full end of title visible, single redraw at end of pause.
         let end_pause_start = t0 + START_PAUSE + scroll_dur;
-        let next = state.advance(available, true, true, end_pause_start).unwrap();
-        assert!((state.offset - distance).abs() < 0.01);
-        assert_eq!(state.alpha, 1.0);
-        assert_eq!(next, end_pause_start + END_PAUSE);
+        let next = state.advance(available, true, end_pause_start);
+        assert!((state.motion.offset - distance).abs() < 0.01);
+        assert_eq!(state.motion.alpha, 1.0);
+        assert_eq!(next, RedrawRequest::At(end_pause_start + END_PAUSE));
 
         // 4. Fade out at the end of the title.
         let mid_fade_out = end_pause_start + END_PAUSE + FADE_OUT / 2;
-        let _ = state.advance(available, true, true, mid_fade_out).unwrap();
-        assert!((state.offset - distance).abs() < 0.01);
-        assert!(state.alpha > 0.0 && state.alpha < 1.0);
+        assert_eq!(
+            state.advance(available, true, mid_fade_out),
+            RedrawRequest::NextFrame
+        );
+        assert!((state.motion.offset - distance).abs() < 0.01);
+        assert!(state.motion.alpha > 0.0 && state.motion.alpha < 1.0);
 
         // 5. Reset pause: text is hidden and already returned to the start.
         let reset_start = end_pause_start + END_PAUSE + FADE_OUT;
-        let next = state.advance(available, true, true, reset_start).unwrap();
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 0.0);
-        assert_eq!(next, reset_start + RESET_PAUSE);
+        let next = state.advance(available, true, reset_start);
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 0.0);
+        assert_eq!(next, RedrawRequest::At(reset_start + RESET_PAUSE));
 
         // 6. Fade in back at the start.
         let mid_fade_in = reset_start + RESET_PAUSE + FADE_IN / 2;
-        let _ = state.advance(available, true, true, mid_fade_in).unwrap();
-        assert_eq!(state.offset, 0.0);
-        assert!(state.alpha > 0.0 && state.alpha < 1.0);
+        assert_eq!(
+            state.advance(available, true, mid_fade_in),
+            RedrawRequest::NextFrame
+        );
+        assert_eq!(state.motion.offset, 0.0);
+        assert!(state.motion.alpha > 0.0 && state.motion.alpha < 1.0);
 
         // 7. Full cycle repeats cleanly from StartPause.
         let cycle_end = reset_start + RESET_PAUSE + FADE_IN;
-        let next = state.advance(available, true, true, cycle_end).unwrap();
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
-        assert_eq!(next, cycle_end + START_PAUSE);
+        let next = state.advance(available, true, cycle_end);
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
+        assert_eq!(next, RedrawRequest::At(cycle_end + START_PAUSE));
     }
 
     #[test]
@@ -477,22 +476,26 @@ mod tests {
             ..Default::default()
         };
         let t0 = Instant::now();
-        let _ = state.advance(140.0, true, true, t0).unwrap();
-        let _ = state
-            .advance(140.0, true, true, t0 + START_PAUSE + Duration::from_secs(1))
-            .unwrap();
-        assert!(state.offset > 0.0);
+        state.advance(140.0, true, t0);
+        state.advance(140.0, true, t0 + START_PAUSE + Duration::from_secs(1));
+        assert!(state.motion.offset > 0.0);
 
         // Disabling animations resets to stationary immediately.
-        assert!(state.advance(140.0, false, true, t0 + Duration::from_secs(3)).is_none());
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
+        assert_eq!(
+            state.advance(140.0, false, t0 + Duration::from_secs(3)),
+            RedrawRequest::Wait
+        );
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
 
         // Re-enabling and then widening past text_width stops scheduling.
-        let _ = state.advance(140.0, true, true, t0 + Duration::from_secs(4)).unwrap();
-        assert!(state.advance(300.0, true, true, t0 + Duration::from_secs(5)).is_none());
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
+        state.advance(140.0, true, t0 + Duration::from_secs(4));
+        assert_eq!(
+            state.advance(300.0, true, t0 + Duration::from_secs(5)),
+            RedrawRequest::Wait
+        );
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
     }
 
     #[tokio::test]
@@ -525,7 +528,8 @@ mod tests {
         assert_eq!(shell.redraw_request(), window::RedrawRequest::Wait);
 
         // Long title overflows -> starts cycle and scrolls.
-        let long_title = "Очень длинное название трека, которое точно не помещается в карточку волны";
+        let long_title =
+            "Очень длинное название трека, которое точно не помещается в карточку волны";
         let mut long: Element<'_, ()> = text(long_title, 14.0, style::STRONG, Color::WHITE, true);
         long.as_widget().diff(&mut tree);
         let node = long.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -560,7 +564,8 @@ mod tests {
             &mut shell,
             &viewport,
         );
-        assert!(tree.state.downcast_ref::<MarqueeState>().offset > 0.0);
+        assert_eq!(shell.redraw_request(), RedrawRequest::NextFrame);
+        assert!(tree.state.downcast_ref::<MarqueeState>().motion.offset > 0.0);
 
         // Changing to another long title resets offset back to 0.
         let mut other: Element<'_, ()> = text(
@@ -573,9 +578,9 @@ mod tests {
         other.as_widget().diff(&mut tree);
         let node = other.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let state = tree.state.downcast_ref::<MarqueeState>();
-        assert_eq!(state.offset, 0.0);
-        assert_eq!(state.alpha, 1.0);
-        assert!(state.started.is_none());
+        assert_eq!(state.motion.offset, 0.0);
+        assert_eq!(state.motion.alpha, 1.0);
+        assert!(state.motion.started.is_none());
 
         // Off-screen widget does not request redraws.
         let offscreen = Rectangle::new(Point::new(0.0, 500.0), Size::new(400.0, 300.0));

@@ -122,6 +122,7 @@ def handle(request, Service, api, client):
 
 
 def main():
+    check = sys.argv[1:] == ["--check"]
     logging.disable(logging.CRITICAL)
     # The upstream defaults create a disk log during import. Route this child’s
     # library loggers to the disabled standard logger instead.
@@ -133,7 +134,12 @@ def main():
             from vkpymusic import Service, vk_api
             from vkpymusic.client import VkMobileClient
         except ImportError:
+            if check:
+                raise SystemExit(1) from None
             send("error", message="Адаптер ВК не установлен. См. инструкции в README.")
+            return
+        if check:
+            print(sys.version.split()[0], file=wire)
             return
         try:
             handle(receive(), Service, vk_api, VkMobileClient)

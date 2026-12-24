@@ -2,8 +2,17 @@ use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Strok
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use super::style;
+use crate::model::Platform;
 
-#[derive(Clone, Copy)]
+pub(in crate::view) fn platform_icon(platform: Platform) -> Icon {
+    match platform {
+        Platform::Vk => Icon::PlatformVk,
+        Platform::YouTube => Icon::PlatformYouTube,
+        Platform::SoundCloud => Icon::PlatformSoundCloud,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Play,
     Pause,
@@ -29,6 +38,7 @@ pub enum Icon {
     Plus,
     Close,
     Settings,
+    Panel(bool),
     Flask,
     Artist,
     ChevronRight,
@@ -78,19 +88,30 @@ impl<Message> canvas::Program<Message> for Glyph {
         bounds: Rectangle,
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let scale = (bounds.width.min(bounds.height) / 24.).max(0.1);
-        frame.scale(scale);
         let color = match self.1 {
             GlyphColor::Fixed(color) => color,
             GlyphColor::Themed(select) => select(style::of(theme)),
         };
+        vec![self.0.geometry(renderer, bounds.size(), color)]
+    }
+}
+
+impl Icon {
+    pub(super) fn geometry(self, renderer: &Renderer, size: Size, color: Color) -> Geometry {
+        let mut frame = Frame::new(renderer, size);
+        let scale = (size.width.min(size.height) / 24.).max(0.1);
+        frame.scale(scale);
+        self.paint(&mut frame, color, scale);
+        frame.into_geometry()
+    }
+
+    pub(super) fn paint(self, frame: &mut Frame, color: Color, scale: f32) {
         let stroke = Stroke::default()
             .with_color(color)
             .with_width(1.7)
             .with_line_cap(LineCap::Round)
             .with_line_join(LineJoin::Round);
-        match self.0 {
+        match self {
             Icon::Play => frame.fill(&shape(&[(8., 4.5), (20., 12.), (8., 19.5)]), color),
             Icon::Pause => {
                 frame.fill_rectangle(Point::new(6., 5.), Size::new(4., 14.), color);
@@ -117,17 +138,7 @@ impl<Message> canvas::Program<Message> for Glyph {
                 }
             }
             Icon::Repeat | Icon::RepeatOne => {
-                for points in [
-                    &[(4., 11.), (4., 7.), (6., 5.), (20., 5.)][..],
-                    &[(17., 2.), (20., 5.), (17., 8.)],
-                    &[(20., 13.), (20., 17.), (18., 19.), (4., 19.)],
-                    &[(7., 16.), (4., 19.), (7., 22.)],
-                ] {
-                    frame.stroke(&line(points), stroke);
-                }
-                if matches!(self.0, Icon::RepeatOne) {
-                    frame.stroke(&line(&[(10.5, 11.), (12., 9.5), (12., 14.5)]), stroke);
-                }
+                paint_repeat(frame, color, if self == Icon::RepeatOne { 1. } else { 0. });
             }
             Icon::Volume => {
                 frame.stroke(
@@ -239,7 +250,7 @@ impl<Message> canvas::Program<Message> for Glyph {
                     );
                     path.close();
                 });
-                if matches!(self.0, Icon::HeartFilled) {
+                if matches!(self, Icon::HeartFilled) {
                     frame.fill(&heart, color);
                 } else {
                     frame.stroke(&heart, stroke);
@@ -264,7 +275,7 @@ impl<Message> canvas::Program<Message> for Glyph {
                     Size::new(3.4, 9.0),
                     1.2.into(),
                 );
-                if matches!(self.0, Icon::ThumbDownFilled) {
+                if matches!(self, Icon::ThumbDownFilled) {
                     frame.fill(&thumb, color);
                     frame.fill(&cuff, color);
                 } else {
@@ -295,15 +306,18 @@ impl<Message> canvas::Program<Message> for Glyph {
                 frame.stroke(&flask, stroke);
                 frame.stroke(&line(&[(7.3, 14.5), (16.7, 14.5)]), stroke);
             }
-            Icon::Settings => {
-                frame.stroke(&Path::circle(Point::new(12., 12.), 3.3), stroke);
-                for step in 0..8 {
-                    let angle = step as f32 * std::f32::consts::FRAC_PI_4;
-                    let (sin, cos) = angle.sin_cos();
-                    let p1 = Point::new(12. + cos * 5.8, 12. + sin * 5.8);
-                    let p2 = Point::new(12. + cos * 8.4, 12. + sin * 8.4);
-                    frame.stroke(&line(&[(p1.x, p1.y), (p2.x, p2.y)]), stroke);
-                }
+            Icon::Settings => draw_gear(frame, stroke),
+            Icon::Panel(expand) => {
+                frame.stroke(
+                    &Path::rounded_rectangle(Point::new(2., 4.), Size::new(20., 16.), 3.into()),
+                    stroke,
+                );
+                frame.stroke(&line(&[(9., 4.), (9., 20.)]), stroke);
+                let d = if expand { 1. } else { -1. };
+                frame.stroke(
+                    &line(&[(15. - d, 9.), (15. + 2. * d, 12.), (15. - d, 15.)]),
+                    stroke,
+                );
             }
             Icon::Artist => {
                 frame.stroke(&Path::circle(Point::new(12., 8.5), 3.6), stroke);
@@ -392,7 +406,7 @@ impl<Message> canvas::Program<Message> for Glyph {
             Icon::PlatformVk => {
                 let bold = Stroke::default()
                     .with_color(color)
-                    .with_width(2.15)
+                    .with_width(2.15 * scale.max(1.))
                     .with_line_cap(LineCap::Round)
                     .with_line_join(LineJoin::Round);
                 // Stylized VK monogram
@@ -415,7 +429,10 @@ impl<Message> canvas::Program<Message> for Glyph {
                 frame.stroke(&k_bot, bold);
             }
             Icon::PlatformYouTube => {
-                frame.stroke(&Path::circle(Point::new(12., 12.), 8.8), stroke);
+                frame.stroke(
+                    &Path::circle(Point::new(12., 12.), 8.8),
+                    stroke.with_width(1.7 * scale.max(1.)),
+                );
                 let thin = Stroke::default()
                     .with_color(Color {
                         a: color.a * 0.55,
@@ -428,7 +445,7 @@ impl<Message> canvas::Program<Message> for Glyph {
             Icon::PlatformSoundCloud => {
                 let bar = Stroke::default()
                     .with_color(color)
-                    .with_width(1.75)
+                    .with_width(1.75 * scale.max(1.))
                     .with_line_cap(LineCap::Round);
                 frame.stroke(&line(&[(3.0, 13.4), (3.0, 16.8)]), bar);
                 frame.stroke(&line(&[(5.8, 10.8), (5.8, 16.8)]), bar);
@@ -451,7 +468,28 @@ impl<Message> canvas::Program<Message> for Glyph {
                 frame.fill(&cloud, color);
             }
         }
-        vec![frame.into_geometry()]
+    }
+}
+
+pub(super) fn paint_repeat(frame: &mut Frame, color: Color, one: f32) {
+    let stroke = Stroke::default()
+        .with_color(color)
+        .with_width(1.7)
+        .with_line_cap(LineCap::Round)
+        .with_line_join(LineJoin::Round);
+    for points in [
+        &[(4., 11.), (4., 7.), (6., 5.), (20., 5.)][..],
+        &[(17., 2.), (20., 5.), (17., 8.)],
+        &[(20., 13.), (20., 17.), (18., 19.), (4., 19.)],
+        &[(7., 16.), (4., 19.), (7., 22.)],
+    ] {
+        frame.stroke(&line(points), stroke);
+    }
+    if one > 0. {
+        frame.stroke(
+            &line(&[(10.5, 11.), (12., 9.5), (12., 14.5)]),
+            stroke.with_color(color.scale_alpha(one)),
+        );
     }
 }
 
@@ -459,7 +497,7 @@ fn line(points: &[(f32, f32)]) -> Path {
     path(points, false)
 }
 
-fn shape(points: &[(f32, f32)]) -> Path {
+pub(super) fn shape(points: &[(f32, f32)]) -> Path {
     path(points, true)
 }
 
@@ -474,4 +512,93 @@ fn path(points: &[(f32, f32)], closed: bool) -> Path {
             path.close();
         }
     })
+}
+
+fn draw_gear(frame: &mut Frame, stroke: Stroke<'_>) {
+    let mut teeth = [(0., 0.); 32];
+    for (index, point) in teeth.iter_mut().enumerate() {
+        let (offset, radius) = [(-0.31, 7.4), (-0.16, 10.), (0.16, 10.), (0.31, 7.4)][index % 4];
+        let angle = (index / 4) as f32 * std::f32::consts::FRAC_PI_4 + offset;
+        *point = (12. + radius * angle.cos(), 12. + radius * angle.sin());
+    }
+    frame.stroke(&shape(&teeth), stroke);
+    frame.stroke(&Path::circle(Point::new(12., 12.), 3.2), stroke);
+}
+
+pub fn gear<Message: 'static>(
+    color: Color,
+    animated: bool,
+    width: f32,
+) -> iced::Element<'static, Message> {
+    if !animated {
+        return draw_sized(Icon::Settings, color, 20.).into();
+    }
+    canvas::Canvas::new(Gear { color, width })
+        .width(20)
+        .height(20)
+        .into()
+}
+
+struct Gear {
+    color: Color,
+    width: f32,
+}
+
+#[derive(Default)]
+struct GearState {
+    progress: f32,
+    last: Option<std::time::Instant>,
+}
+
+impl<Message> canvas::Program<Message> for Gear {
+    type State = GearState;
+
+    fn update(
+        &self,
+        state: &mut GearState,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
+            return None;
+        };
+        let button = Rectangle {
+            x: bounds.x - 14.,
+            y: bounds.y - 11.,
+            width: self.width,
+            height: 42.,
+        };
+        let target = if cursor.is_over(button) { 1. } else { 0. };
+        let dt = state
+            .last
+            .map_or(0., |last| now.saturating_duration_since(last).as_secs_f32());
+        state.progress += (target - state.progress).clamp(-dt * 5., dt * 5.);
+        state.last = (state.progress != target).then_some(*now);
+        state.last.map(|_| canvas::Action::request_redraw())
+    }
+
+    fn draw(
+        &self,
+        state: &GearState,
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.translate(iced::Vector::new(10., 10.));
+        let t = state.progress;
+        frame.rotate(0.55 * t * t * (3. - 2. * t));
+        frame.scale(20_f32 / 24.);
+        frame.translate(iced::Vector::new(-12., -12.));
+        draw_gear(
+            &mut frame,
+            Stroke::default()
+                .with_color(self.color)
+                .with_width(1.7)
+                .with_line_join(LineJoin::Round),
+        );
+        vec![frame.into_geometry()]
+    }
 }

@@ -68,13 +68,17 @@ impl Session {
 }
 
 impl StreamCache {
-    fn cached_stream(&self, track: &Track) -> Vec<Url> {
+    fn cached_stream(&self, track: &Track, minimum: Duration) -> Vec<Url> {
         let now = Instant::now();
         let mut streams = self.0.lock().expect("stream address lock");
         streams.retain(|entry| entry.expires > now);
         streams
             .iter()
-            .find(|entry| entry.key.0 == track.owner && entry.key.1 == track.id)
+            .find(|entry| {
+                entry.key.0 == track.owner
+                    && entry.key.1 == track.id
+                    && entry.expires.duration_since(now) > minimum
+            })
             .map(|entry| entry.addresses.clone())
             .unwrap_or_default()
     }
@@ -672,7 +676,7 @@ impl Source {
                     let Reply::Tracks { mut tracks, .. } =
                         vk.request(json!({"action":"search","query":query})).await?
                     else {
-                        return Err("Неожиданный ответ адаптера ВК".into());
+                        return Err("Не удалось прочитать ответ ВК".into());
                     };
                     tracks.retain(Track::valid);
                     Ok(tracks)
@@ -799,13 +803,31 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_youtube_stream(&self, track: &Track, lifetime: Duration) {
+        let Self::Vk(vk) = self else {
+            panic!("requires a real source")
+        };
+        let cache = &vk.0.youtube_streams;
+        cache.remember_stream(track, &[Url::parse("https://example.org/audio").unwrap()]);
+        cache.0.lock().unwrap().front_mut().unwrap().expires = Instant::now() + lifetime;
+    }
+
     pub fn cached_stream(&self, track: &Track) -> Vec<Url> {
+        self.cached_stream_for(track, Duration::ZERO)
+    }
+
+    pub fn cached_stream_for(&self, track: &Track, minimum: Duration) -> Vec<Url> {
         match self {
-            Self::Vk(vk) if track.is_youtube() => vk.0.youtube_streams.cached_stream(track),
-            Self::Vk(vk) if track.is_soundcloud() => vk.0.soundcloud_streams.cached_stream(track),
+            Self::Vk(vk) if track.is_youtube() => {
+                vk.0.youtube_streams.cached_stream(track, minimum)
+            }
+            Self::Vk(vk) if track.is_soundcloud() => {
+                vk.0.soundcloud_streams.cached_stream(track, minimum)
+            }
             Self::Vk(vk) => vk
                 .session()
-                .map(|session| session.streams.cached_stream(track))
+                .map(|session| session.streams.cached_stream(track, minimum))
                 .unwrap_or_default(),
             Self::Demo => Vec::new(),
         }
@@ -837,13 +859,29 @@ impl Source {
         urls
     }
 
-    pub async fn resolve(&self, track: Track) -> Result<(Vec<Url>, Option<Track>), String> {
+    pub async fn resolve_for_playback(
+        &self,
+        track: Track,
+        youtube_cookie: Option<&str>,
+    ) -> Result<(Vec<Url>, Option<Track>), String> {
         let Self::Vk(vk) = self else {
             return Err("Поток ВК недоступен в демо".into());
         };
         if track.is_youtube() {
-            let urls = youtube::resolve(&track.id).await?;
-            vk.0.youtube_streams.remember_stream(&track, &urls);
+            let player = &vk.0.youtube_direct;
+            if youtube_cookie.is_none() || !player.requires_login(&track.id) {
+                match player.extract(&track.id).await {
+                    Ok(urls) => {
+                        vk.0.youtube_streams.remember_stream(&track, &urls);
+                        return Ok((urls, None));
+                    }
+                    Err(error) if error == youtube::GUEST_LOGIN_REQUIRED => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let cookie = youtube_cookie.ok_or("Войди в YouTube Music для воспроизведения")?;
+            // Account streams belong to this playback only, outside the guest cache.
+            let urls = youtube::account_stream(&track.id, cookie).await?;
             return Ok((urls, None));
         }
         if track.is_soundcloud() {
@@ -898,7 +936,7 @@ impl Source {
                     Ok((candidates, metadata))
                 }
             }
-            _ => Err("Неожиданный ответ адаптера ВК".into()),
+            _ => Err("Не удалось прочитать ответ ВК".into()),
         }
     }
 
@@ -1044,9 +1082,13 @@ impl Vk {
     }
 
     fn current_web_session(&self, session: &Session) -> Result<Arc<Session>, String> {
-        self.session()
-            .filter(|active| Arc::ptr_eq(&active.music_access, &session.music_access))
-            .ok_or_else(|| "Сессия ВК изменилась. Повтори запрос.".into())
+        let active = self
+            .session()
+            .ok_or("Вход в ВК завершён. Войди снова в настройках.")?;
+        if !Arc::ptr_eq(&active.music_access, &session.music_access) {
+            return Err("Ты заново вошёл в ВК. Повтори действие.".into());
+        }
+        Ok(active)
     }
 
     async fn music_key(&self, session: &Session) -> Result<Arc<str>, String> {
@@ -1309,10 +1351,10 @@ impl Bridge {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| format!("Не удалось запустить адаптер ВК: {error}"))?;
-        let input = child.stdin.take().ok_or("Адаптер ВК не открыл stdin")?;
+            .map_err(|_| "Не удалось запустить ВК. Попробуй перезапустить плеер.")?;
+        let input = child.stdin.take().ok_or("Не удалось отправить запрос в ВК")?;
         let output =
-            BufReader::new(child.stdout.take().ok_or("Адаптер ВК не открыл stdout")?).lines();
+            BufReader::new(child.stdout.take().ok_or("Не удалось получить ответ ВК")?).lines();
         Ok(Self {
             _child: child,
             input,
@@ -1326,7 +1368,7 @@ impl Bridge {
         self.input
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| "Связь с адаптером ВК потеряна".into())
+            .map_err(|_| "Связь с ВК прервалась. Повтори попытку.".into())
     }
 
     async fn reply(&mut self) -> Result<Reply, String> {
@@ -1334,9 +1376,9 @@ impl Bridge {
             .output
             .next_line()
             .await
-            .map_err(|_| "Не удалось прочитать ответ адаптера ВК")?
-            .ok_or("Адаптер ВК завершился без ответа")?;
-        serde_json::from_str(&line).map_err(|_| "Адаптер ВК вернул повреждённый ответ".into())
+            .map_err(|_| "Не удалось прочитать ответ ВК")?
+            .ok_or("ВК не ответил. Повтори попытку.")?;
+        serde_json::from_str(&line).map_err(|_| "Не удалось прочитать ответ ВК".into())
     }
 }
 

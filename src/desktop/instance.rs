@@ -29,7 +29,7 @@ mod unix {
     const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
 
     pub enum InstanceAcquisition {
-        Primary(SingleInstance),
+        Primary(SingleInstance, Option<ActivationReceiver>),
         ActivatedExisting,
     }
 
@@ -45,17 +45,12 @@ mod unix {
         socket_path: PathBuf,
         shutdown: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
-        activations: Option<ActivationReceiver>,
         _lock_file: File,
     }
 
     impl SingleInstance {
         pub fn acquire() -> Result<InstanceAcquisition, String> {
             acquire_in(resolve_runtime_dir())
-        }
-
-        pub fn take_activations(&mut self) -> Option<ActivationReceiver> {
-            self.activations.take()
         }
     }
 
@@ -163,10 +158,7 @@ mod unix {
                     )
                 })?;
                 let meta = fs::symlink_metadata(dir).map_err(|meta_err| {
-                    format!(
-                        "Не удалось проверить каталог {}: {meta_err}",
-                        dir.display()
-                    )
+                    format!("Не удалось проверить каталог {}: {meta_err}", dir.display())
                 })?;
                 if !meta.file_type().is_dir() || meta.uid() != uid {
                     return Err(format!(
@@ -203,7 +195,10 @@ mod unix {
                 .mode(0o600)
                 .open(&lock_path)
                 .map_err(|error| {
-                    format!("Не удалось открыть файл блокировки {}: {error}", lock_path.display())
+                    format!(
+                        "Не удалось открыть файл блокировки {}: {error}",
+                        lock_path.display()
+                    )
                 })?;
 
             match lock_file.try_lock() {
@@ -242,7 +237,10 @@ mod unix {
         }
 
         let listener = UnixListener::bind(&socket_path).map_err(|error| {
-            format!("Не удалось создать сокет {}: {error}", socket_path.display())
+            format!(
+                "Не удалось создать сокет {}: {error}",
+                socket_path.display()
+            )
         })?;
         let _ = fs::set_permissions(&socket_path, Permissions::from_mode(0o600));
 
@@ -274,13 +272,15 @@ mod unix {
                 format!("Не удалось запустить поток активации: {error}")
             })?;
 
-        Ok(InstanceAcquisition::Primary(SingleInstance {
-            socket_path,
-            shutdown,
-            worker: Some(worker),
-            activations: Some(ActivationReceiver(receiver)),
-            _lock_file: lock_file,
-        }))
+        Ok(InstanceAcquisition::Primary(
+            SingleInstance {
+                socket_path,
+                shutdown,
+                worker: Some(worker),
+                _lock_file: lock_file,
+            },
+            Some(ActivationReceiver(receiver)),
+        ))
     }
 
     fn notify_existing(socket_path: &Path) -> bool {
@@ -324,11 +324,10 @@ mod unix {
         #[test]
         fn second_instance_activates_primary_and_returns_activated_existing() {
             let dir = TempDir::new("inst-1");
-            let mut primary = match acquire_in(dir.0.clone()).unwrap() {
-                InstanceAcquisition::Primary(instance) => instance,
-                InstanceAcquisition::ActivatedExisting => panic!("expected primary instance"),
+            let (_primary, mut rx) = match acquire_in(dir.0.clone()).unwrap() {
+                InstanceAcquisition::Primary(instance, Some(rx)) => (instance, rx),
+                _ => panic!("expected primary instance"),
             };
-            let mut rx = primary.take_activations().expect("activation receiver");
 
             let second = acquire_in(dir.0.clone()).unwrap();
             assert!(matches!(second, InstanceAcquisition::ActivatedExisting));
@@ -348,11 +347,10 @@ mod unix {
             drop(stale_listener);
             assert!(socket_path.exists());
 
-            let mut primary = match acquire_in(dir.0.clone()).unwrap() {
-                InstanceAcquisition::Primary(instance) => instance,
-                InstanceAcquisition::ActivatedExisting => panic!("expected stale socket recovery"),
+            let (_primary, mut rx) = match acquire_in(dir.0.clone()).unwrap() {
+                InstanceAcquisition::Primary(instance, Some(rx)) => (instance, rx),
+                _ => panic!("expected stale socket recovery"),
             };
-            let mut rx = primary.take_activations().expect("activation receiver");
 
             let second = acquire_in(dir.0.clone()).unwrap();
             assert!(matches!(second, InstanceAcquisition::ActivatedExisting));
@@ -370,15 +368,15 @@ mod unix {
             let socket_path = dir.0.join(SOCKET_FILE);
 
             let primary = match acquire_in(dir.0.clone()).unwrap() {
-                InstanceAcquisition::Primary(instance) => instance,
-                InstanceAcquisition::ActivatedExisting => panic!("expected primary instance"),
+                InstanceAcquisition::Primary(instance, _) => instance,
+                _ => panic!("expected primary instance"),
             };
             assert!(socket_path.exists());
             drop(primary);
             assert!(!socket_path.exists());
 
             let reopened = acquire_in(dir.0.clone()).unwrap();
-            assert!(matches!(reopened, InstanceAcquisition::Primary(_)));
+            assert!(matches!(reopened, InstanceAcquisition::Primary(..)));
         }
 
         #[test]
@@ -410,7 +408,7 @@ mod unix {
 #[cfg(not(unix))]
 mod unix {
     pub enum InstanceAcquisition {
-        Primary(SingleInstance),
+        Primary(SingleInstance, Option<ActivationReceiver>),
         ActivatedExisting,
     }
 
@@ -426,11 +424,7 @@ mod unix {
 
     impl SingleInstance {
         pub fn acquire() -> Result<InstanceAcquisition, String> {
-            Ok(InstanceAcquisition::Primary(Self))
-        }
-
-        pub fn take_activations(&mut self) -> Option<ActivationReceiver> {
-            None
+            Ok(InstanceAcquisition::Primary(Self, None))
         }
     }
 }

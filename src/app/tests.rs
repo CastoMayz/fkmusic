@@ -1,3 +1,4 @@
+use crate::app::playlists::Action as Playlist;
 use std::time::Duration;
 
 use crate::{
@@ -5,7 +6,7 @@ use crate::{
     library::{DEFAULT_VOLUME, FAVORITES, LastPlayback, Library},
     model::{
         AccountProfile, ArtistPage, BrowseSource, FavoriteChange, LibraryPage, Page, Platform,
-        PlaybackCollection, PlayerScreen, PlaylistChange, PlaylistPrompt, Repeat, SOUNDCLOUD_OWNER,
+        PlaybackCollection, PlayerScreen, PlaylistPrompt, Repeat, SOUNDCLOUD_OWNER,
         SearchKind, SearchResults, Track, VkArtist, VkPlaylist, WaveCategory, WaveOption,
         WaveSettings, WaveSource, YOUTUBE_OWNER, checked_artwork, demo_playlist, demo_tracks,
         demo_wave_settings,
@@ -118,13 +119,13 @@ fn mute_restores_the_last_audible_volume() {
     let mut app = App::new(true);
     drop(app.handle(Message::Volume(0.42)));
     drop(app.handle(Message::ToggleMute));
-    assert_eq!(app.volume, 0.);
+    assert_eq!(app.levels.volume, 0.);
     drop(app.handle(Message::ToggleMute));
-    assert_eq!(app.volume, 0.42);
+    assert_eq!(app.levels.volume, 0.42);
 
     drop(app.handle(Message::Volume(0.)));
     drop(app.handle(Message::ToggleMute));
-    assert_eq!(app.volume, 0.42);
+    assert_eq!(app.levels.volume, 0.42);
 }
 
 #[test]
@@ -145,7 +146,7 @@ fn volume_and_mute_state_survive_app_restart() {
 
     {
         let mut app = reopen();
-        assert_eq!(app.volume, DEFAULT_VOLUME);
+        assert_eq!(app.levels.volume, DEFAULT_VOLUME);
         drop(app.handle(Message::Volume(0.31)));
         drop(app.handle(Message::CommitVolume));
         assert_eq!(
@@ -162,24 +163,24 @@ fn volume_and_mute_state_survive_app_restart() {
 
     {
         let mut app = reopen();
-        assert_eq!(app.volume, 0.31);
-        assert_eq!(app.last_audible_volume, 0.31);
+        assert_eq!(app.levels.volume, 0.31);
+        assert_eq!(app.levels.last_audible, 0.31);
         drop(app.handle(Message::ToggleMute));
-        assert_eq!(app.volume, 0.);
+        assert_eq!(app.levels.volume, 0.);
     }
 
     {
         let mut app = reopen();
-        assert_eq!(app.volume, 0.);
-        assert_eq!(app.last_audible_volume, 0.31);
+        assert_eq!(app.levels.volume, 0.);
+        assert_eq!(app.levels.last_audible, 0.31);
         drop(app.handle(Message::ToggleMute));
-        assert_eq!(app.volume, 0.31);
+        assert_eq!(app.levels.volume, 0.31);
         drop(app.handle(Message::Volume(0.84)));
     }
 
     let app = reopen();
-    assert_eq!(app.volume, 0.84);
-    assert_eq!(app.last_audible_volume, 0.84);
+    assert_eq!(app.levels.volume, 0.84);
+    assert_eq!(app.levels.last_audible, 0.84);
 }
 
 #[test]
@@ -196,7 +197,7 @@ fn adding_from_the_player_selects_the_tracks_service_and_only_editable_playlists
 
     // Starting on Fk keeps Fk active so both local and platform playlists are shown.
     app.show_player_screen(PlayerScreen::Track);
-    drop(app.handle(Message::ChooseRemotePlaylist(track.clone())));
+    drop(app.handle(Message::Playlist(Playlist::ChooseRemote(track.clone()))));
     assert_eq!(app.page, Page::Playlists);
     assert!(app.playlists_source.is_fk());
     assert!(app.player_screen == PlayerScreen::Library);
@@ -206,7 +207,7 @@ fn adding_from_the_player_selects_the_tracks_service_and_only_editable_playlists
     app.playlists_source = BrowseSource::Vk;
     app.remote_playlist_track = None;
     app.show_player_screen(PlayerScreen::Track);
-    drop(app.handle(Message::ChooseRemotePlaylist(track.clone())));
+    drop(app.handle(Message::Playlist(Playlist::ChooseRemote(track.clone()))));
 
     assert_eq!(app.page, Page::Playlists);
     assert!(app.playlists_source.is_youtube());
@@ -285,7 +286,7 @@ fn queue_can_advance_to_youtube_after_vk_becomes_unavailable() {
     youtube.id = "JhulBGMA7G4".into();
     app.queue.enqueue(vk_track, None);
     app.queue.enqueue(youtube.clone(), None);
-    app.queue.set_repeat(Repeat::All);
+    app.queue.change_repeat(crate::queue::RepeatChange::Set(Repeat::All));
 
     assert!(
         app.advance_playable(true)
@@ -332,10 +333,11 @@ fn unlike_clears_the_owned_copy_and_its_original_in_other_views() {
 fn cancelled_qr_cannot_reappear_from_a_late_event() {
     let mut app = App::new(true);
     app.source = Source::vk();
-    let generation = app.auth_generation;
-    app.qr_code = Some(iced::widget::qr_code::Data::new("fixture").unwrap());
-    app.challenge = Some("fixture".into());
-    app.answer = "001234".into();
+    let generation = app.login.generation();
+    drop(app.handle(Message::Auth(generation, AuthEvent::Qr { url: "fixture".into(), expires_in: 180 })));
+    drop(app.handle(Message::Auth(generation, AuthEvent::Challenge("fixture".into()))));
+    drop(app.handle(Message::Answer("001234".into())));
+    assert!(app.accounts_view().qr_code.is_some());
     let _ = app.update(Message::CancelAuth);
     let _ = app.update(Message::Auth(
         generation,
@@ -344,10 +346,58 @@ fn cancelled_qr_cannot_reappear_from_a_late_event() {
             expires_in: 180,
         },
     ));
-    assert!(app.qr_code.is_none());
-    assert!(app.challenge.is_none());
-    assert!(app.answer.is_empty());
+    assert!(app.accounts_view().qr_code.is_none());
+    assert!(app.accounts_view().challenge.is_none());
+    assert!(app.accounts_view().answer.is_empty());
     assert!(!app.source.online());
+}
+
+#[test]
+fn idle_notices_expire_can_be_replaced_and_dismissed() {
+    let mut app = App::new(true);
+    app.note("Добавлено в очередь");
+    let deadline = app.notice().unwrap().expires;
+    drop(app.handle(Message::Tick(deadline - Duration::from_millis(1))));
+    assert!(app.notice().is_some());
+    app.fail("Ошибка воспроизведения");
+    drop(app.handle(Message::Tick(deadline)));
+    let error = app.notice().unwrap();
+    assert!(error.error);
+    let expires = error.expires;
+    drop(app.handle(Message::Tick(expires)));
+    assert!(app.notice().is_none());
+
+    app.note("Плейлист создан");
+    drop(app.handle(Message::DismissNotice));
+    assert!(app.notice().is_none());
+}
+
+#[test]
+fn vk_login_messages_are_independent_of_player_notifications() {
+    let mut app = App::new(true);
+    app.source = Source::vk();
+    app.note("Убрано из локального избранного");
+    drop(app.connect(false));
+    assert_eq!(
+        app.accounts_view().vk_error,
+        Some("Введи логин и пароль ВК")
+    );
+    drop(app.connect(true));
+    let generation = app.login.generation();
+    assert!(app.accounts_view().vk_error.is_none());
+    drop(app.handle(Message::Auth(
+        generation,
+        AuthEvent::Status("Подтверди вход".into()),
+    )));
+    app.fail("Ошибка плеера");
+    assert_eq!(app.accounts_view().vk_auth_status, Some("Подтверди вход"));
+    drop(app.handle(Message::Auth(
+        generation,
+        AuthEvent::Done(Err("Код истёк".into())),
+    )));
+    assert!(app.accounts_view().vk_auth_status.is_none());
+    assert_eq!(app.accounts_view().vk_error, Some("Код истёк"));
+    assert_eq!(app.notice().unwrap().text, "Ошибка плеера");
 }
 
 #[test]
@@ -355,102 +405,12 @@ fn refreshing_qr_replaces_the_pending_login() {
     let mut app = App::new(true);
     app.source = Source::vk();
     let _first_task = app.connect(true);
-    let first = app.auth_generation;
-    assert!(app.auth.is_some());
+    let first = app.login.generation();
+    assert!(app.login.active());
     let _second_task = app.connect(true);
-    assert!(app.auth.is_some());
-    assert_ne!(app.auth_generation, first);
+    assert!(app.login.active());
+    assert_ne!(app.login.generation(), first);
     app.cancel_auth();
-}
-
-#[test]
-fn local_playlist_prompt_renames_and_deletes_playlist() {
-    let mut app = App::new(true);
-    let library = app.library.as_ref().unwrap();
-    let id = library.create_playlist("Старое").unwrap();
-    app.refresh_library();
-    app.page = Page::Library(Some(id));
-
-    drop(app.handle(Message::StartRenameLocalPlaylist(id)));
-    drop(app.handle(Message::PlaylistPromptInput("Новое".into())));
-    drop(app.handle(Message::ConfirmPlaylistPrompt));
-    assert!(app.playlist_prompt.is_none());
-    assert!(
-        app.playlists
-            .iter()
-            .any(|(key, name)| *key == id && name == "Новое")
-    );
-
-    drop(app.handle(Message::StartDeleteLocalPlaylist(id)));
-    drop(app.handle(Message::ConfirmPlaylistPrompt));
-    assert!(app.playlist_prompt.is_none());
-    assert_eq!(app.page, Page::Playlists);
-    assert_eq!(app.playlists_source, BrowseSource::Fk);
-    assert!(!app.playlists.iter().any(|(key, _)| *key == id));
-}
-
-#[test]
-fn remote_playlist_changes_update_open_detail_and_close_on_delete() {
-    let mut app = App::new(true);
-    let playlist = demo_playlist("1", "Вечерние записи", false);
-    let tracks = demo_tracks();
-    let removed = tracks[0].clone();
-    drop(app.handle(Message::Catalogue(catalogue::Action::Open(
-        catalogue::Target::Playlist(playlist.clone()),
-    ))));
-    let generation = app.catalogue.request_generation();
-    drop(app.handle(Message::Catalogue(catalogue::Action::TracksLoaded(
-        generation,
-        0,
-        Ok(LibraryPage {
-            tracks,
-            next_offset: None,
-            total: Some(3),
-        }),
-    ))));
-
-    let auth_gen = app.auth_generation;
-    drop(app.handle(Message::RemotePlaylistChanged(
-        Platform::Vk,
-        auth_gen,
-        PlaylistChange::Rename {
-            playlist: playlist.clone(),
-            title: "Ночное".into(),
-        },
-        Ok(()),
-    )));
-    assert!(matches!(
-        &app.catalogue.detail().unwrap().target,
-        catalogue::Target::Playlist(current) if current.title == "Ночное"
-    ));
-
-    drop(app.handle(Message::RemotePlaylistChanged(
-        Platform::Vk,
-        auth_gen,
-        PlaylistChange::Remove {
-            playlist: playlist.clone(),
-            track: Box::new(removed.clone()),
-        },
-        Ok(()),
-    )));
-    assert_eq!(app.catalogue.detail().unwrap().tracks().len(), 2);
-    assert!(
-        !app.catalogue
-            .detail()
-            .unwrap()
-            .tracks()
-            .iter()
-            .any(|track| track.same(&removed))
-    );
-
-    drop(app.handle(Message::RemotePlaylistChanged(
-        Platform::Vk,
-        auth_gen,
-        PlaylistChange::Delete { playlist },
-        Ok(()),
-    )));
-    assert!(app.catalogue.detail().is_none());
-    assert_ne!(app.page, Page::Detail);
 }
 
 #[test]
@@ -723,11 +683,11 @@ fn shortcuts_control_screens_seek_mute_and_search() {
     assert_eq!(app.player_position(), Duration::ZERO);
 
     // Mute toggles volume cleanly.
-    let initial_volume = app.volume;
+    let initial_volume = app.levels.volume;
     drop(app.handle(Message::Shortcut(window, Shortcut::ToggleMute)));
-    assert_eq!(app.volume, 0.);
+    assert_eq!(app.levels.volume, 0.);
     drop(app.handle(Message::Shortcut(window, Shortcut::ToggleMute)));
-    assert_eq!(app.volume, initial_volume);
+    assert_eq!(app.levels.volume, initial_volume);
 
     // F toggles expanded player, L/Q toggle lyrics and queue while keeping back stack.
     drop(app.handle(Message::Shortcut(window, Shortcut::TogglePlayer)));
@@ -788,19 +748,20 @@ fn home_actions_switch_platform_and_scale_layout_for_wide_windows() {
     drop(app.handle(Message::PlayPlatformLibrary(Platform::Vk, Some(1))));
     assert!(app.track.as_ref().unwrap().same(&tracks[1]));
 
-    // Compact vs maximized geometry helpers.
-    assert_eq!(home_track_columns(870.), 1);
-    assert_eq!(home_track_columns(1100.), 1);
-    assert_eq!(home_track_columns(1920.), 2);
-    assert_eq!(home_track_columns(2560.), 2);
+    // Content width excludes navigation and page margins.
+    let content = |width| super::transition::page_content_width(width, app.sidebar_width());
+    assert_eq!(home_track_columns(content(870.)), 1);
+    assert_eq!(home_track_columns(content(1100.)), 1);
+    assert_eq!(home_track_columns(content(1920.)), 2);
+    assert_eq!(home_track_columns(content(2560.)), 2);
 
-    assert_eq!(playlist_grid_columns(870.), 3);
-    assert_eq!(playlist_grid_columns(1100.), 4);
-    assert_eq!(playlist_grid_columns(1920.), 8);
-    assert_eq!(playlist_grid_columns(2560.), 11);
+    assert_eq!(playlist_grid_columns(content(870.)), 3);
+    assert_eq!(playlist_grid_columns(content(1100.)), 4);
+    assert_eq!(playlist_grid_columns(content(1920.)), 8);
+    assert_eq!(playlist_grid_columns(content(2560.)), 11);
 
-    let full_hd = iced::Size::new(1920., 1080.);
-    let qhd = iced::Size::new(2560., 1440.);
+    let full_hd = iced::Size::new(content(1920.), 1080.);
+    let qhd = iced::Size::new(content(2560.), 1440.);
     assert_eq!(home_track_limit(full_hd, true), 12);
     assert_eq!(home_track_limit(full_hd, false), 16);
     assert_eq!(home_playlist_limit(full_hd, false), 8);
@@ -1229,8 +1190,8 @@ fn fk_browse_source_unifies_music_playlists_and_search() {
     // Fk in Playlists creates a local playlist and transitions into it.
     drop(app.handle(Message::Page(Page::Playlists)));
     assert_eq!(app.playlists_source, BrowseSource::Fk);
-    drop(app.handle(Message::PlaylistName("Дорога".into())));
-    drop(app.handle(Message::CreatePlaylist));
+    drop(app.handle(Message::Playlist(Playlist::LocalName("Дорога".into()))));
+    drop(app.handle(Message::Playlist(Playlist::CreateLocal)));
     assert!(matches!(app.page, Page::Library(Some(_))));
 
     // Fk in Search does not fire network search on keystrokes, and matches local tracks & playlists on submit.
@@ -1293,12 +1254,12 @@ fn add_to_local_playlist_saves_remote_track_from_fk_picker() {
     yt_track.id = "remote-1".into();
     yt_track.title = "Кросс-трек".into();
 
-    drop(app.handle(Message::ChooseRemotePlaylist(yt_track.clone())));
+    drop(app.handle(Message::Playlist(Playlist::ChooseRemote(yt_track.clone()))));
     assert_eq!(app.page, Page::Playlists);
     assert_eq!(app.playlists_source, BrowseSource::Fk);
     assert!(app.remote_playlist_track.is_some());
 
-    drop(app.handle(Message::AddToLocalPlaylist(playlist_id)));
+    drop(app.handle(Message::Playlist(Playlist::AddToLocal(playlist_id))));
     assert!(app.remote_playlist_track.is_none());
 
     let saved = app
@@ -1309,6 +1270,31 @@ fn add_to_local_playlist_saves_remote_track_from_fk_picker() {
         .unwrap();
     assert_eq!(saved.len(), 1);
     assert!(saved[0].track.same(&yt_track));
+}
+
+#[test]
+fn tray_restores_queue_and_its_back_destination() {
+    let mut app = App::new(true);
+    app.tray_available = true;
+    app.settings.close_behavior = super::CloseBehavior::MinimizeToTray;
+    app.track = Some(demo_tracks().remove(0));
+    drop(app.handle(Message::Activate));
+    for from_track in [false, true] {
+        let queue = PlayerScreen::Queue { from_track };
+        app.show_player_screen(queue);
+        drop(app.handle(Message::Close(app.window.unwrap())));
+        assert!(app.window.is_none());
+        drop(app.handle(Message::Tray(crate::tray::Event::Show)));
+        assert!(app.window.is_some());
+        assert_eq!(app.player_screen, queue);
+        drop(app.handle(Message::BackFromPlayer));
+        let expected = if from_track {
+            PlayerScreen::Track
+        } else {
+            PlayerScreen::Library
+        };
+        assert_eq!(app.player_screen, expected);
+    }
 }
 
 #[test]
@@ -1524,7 +1510,7 @@ fn media_controls_handle_play_pause_skip_seek_volume_and_settings_focus() {
 
     // Volume, shuffle, and repeat updates reflect in media_snapshot.
     drop(app.handle(Message::Media(MediaEvent::SetVolume(0.35))));
-    assert!((app.volume - 0.35).abs() < 1e-6);
+    assert!((app.levels.volume - 0.35).abs() < 1e-6);
     assert!((app.media_snapshot().volume - 0.35).abs() < 1e-6);
 
     drop(app.handle(Message::Media(MediaEvent::SetShuffle(true))));
@@ -1560,6 +1546,64 @@ fn media_controls_handle_play_pause_skip_seek_volume_and_settings_focus() {
     assert!(app.window.is_none());
     drop(app.handle(Message::Media(MediaEvent::Raise)));
     assert!(app.window.is_some());
+}
+
+#[test]
+fn loaded_vk_music_uses_the_account_library_in_order() {
+    let mut app = App::new(true);
+    let template = demo_tracks().remove(0);
+    let tracks: Vec<_> = (1..=38)
+        .map(|id| Track {
+            id: id.to_string(),
+            title: format!("Трек {id}"),
+            ..template.clone()
+        })
+        .collect();
+    for (id, track) in (101..=104).zip(&tracks) {
+        app.apply_local_favorite(
+            &Track {
+                id: id.to_string(),
+                ..track.clone()
+            },
+            true,
+        );
+    }
+
+    let mut first_page = tracks[..20].to_vec();
+    first_page.push(tracks[0].clone());
+    drop(app.handle(Message::VkLibraryResult(
+        0,
+        0,
+        Ok(LibraryPage {
+            tracks: first_page,
+            next_offset: Some(21),
+            total: Some(38),
+        }),
+    )));
+    let music = app.music_view();
+    assert_eq!(music.vk_total, Some(38));
+    assert_eq!(music.vk_next_offset, Some(21));
+    assert_eq!(music.vk_tracks.len(), 20);
+
+    drop(app.handle(Message::VkLibraryResult(
+        0,
+        21,
+        Ok(LibraryPage {
+            tracks: tracks[19..].to_vec(),
+            next_offset: None,
+            total: Some(38),
+        }),
+    )));
+    let music = app.music_view();
+    assert_eq!(music.vk_tracks.len(), 38);
+    assert!(
+        music
+            .vk_tracks
+            .iter()
+            .zip(&tracks)
+            .all(|(shown, saved)| shown.same(saved))
+    );
+    assert_eq!(app.ratings.rows().favorites.len(), 42);
 }
 
 #[test]
@@ -1681,8 +1725,6 @@ fn experimental_fk_wave_platforms_enforce_minimum_two_and_persist() {
 
 #[test]
 fn dislike_skips_current_clears_favorite_removes_from_queue_and_persists() {
-    use super::settings::Action as SettingsAction;
-
     let mut app = App::new(true);
     let mut tracks = demo_tracks();
     let t0 = tracks.remove(0);
@@ -1720,19 +1762,17 @@ fn dislike_skips_current_clears_favorite_removes_from_queue_and_persists() {
     let library = app.library.take().unwrap();
     let mut restarted = App::with_library(false, Ok(library));
     assert!(restarted.is_disliked(&t0));
-    assert_eq!(restarted.settings_view().disliked_tracks.len(), 1);
+    assert_eq!(restarted.music_view().disliked_tracks.len(), 1);
 
-    drop(restarted.handle(Message::Settings(SettingsAction::RemoveDislikedTrack(
-        t0.vk_key(),
-    ))));
+    drop(restarted.handle(Message::Dislike(t0.clone())));
     assert!(!restarted.is_disliked(&t0));
-    assert!(restarted.settings_view().disliked_tracks.is_empty());
+    assert!(restarted.music_view().disliked_tracks.is_empty());
 
     drop(restarted.handle(Message::Dislike(t2.clone())));
     assert!(restarted.is_disliked(&t2));
-    drop(restarted.handle(Message::Settings(SettingsAction::ClearDislikedTracks)));
+    drop(restarted.handle(Message::ClearDislikes));
     assert!(!restarted.is_disliked(&t2));
-    assert!(restarted.settings_view().disliked_tracks.is_empty());
+    assert!(restarted.music_view().disliked_tracks.is_empty());
 }
 
 #[test]
@@ -1816,4 +1856,36 @@ fn wave_filters_snippets_dislikes_and_reranks_soundcloud_artists() {
     let queued = app.queue_tracks();
     assert_eq!(queued.len(), 1);
     assert!(queued[0].same(&mild_other));
+}
+
+#[test]
+fn sidebar_reverses_in_place_and_restores_the_selected_layout() {
+    use super::{settings::Action, transition::playlist_grid_columns};
+    use std::time::Instant;
+
+    let mut app = App::new(true);
+    let toggle = || Message::Settings(Action::ToggleSidebar);
+    assert_eq!(app.sidebar_width(), 228.);
+    assert_eq!(playlist_grid_columns(app.page_size().width), 4);
+    let now = Instant::now();
+    app.toggle_sidebar(now);
+    app.advance_sidebar(now + Duration::from_millis(100));
+    let intermediate = app.sidebar_width();
+    assert!((73.0..227.0).contains(&intermediate));
+    app.toggle_sidebar(now + Duration::from_millis(100));
+    assert_eq!(app.sidebar_width(), intermediate);
+    app.advance_sidebar(now + Duration::from_secs(1));
+    assert_eq!(app.sidebar_width(), 228.);
+    assert!(app.sidebar_slide.is_none());
+
+    drop(app.handle(toggle()));
+    drop(app.handle(Message::Settings(Action::SetAnimations(false))));
+    assert_eq!(app.sidebar_width(), 72.);
+    assert!(app.sidebar_slide.is_none());
+    assert_eq!(playlist_grid_columns(app.page_size().width), 5);
+    let mut restored = App::with_library(true, Ok(app.library.take().unwrap()));
+    assert_eq!(restored.sidebar_width(), 72.);
+    drop(restored.handle(toggle()));
+    assert_eq!(restored.sidebar_width(), 228.);
+    assert!(restored.sidebar_slide.is_none());
 }

@@ -36,6 +36,21 @@ unsafe extern "C" {
     fn fkmusic_set_macos_app_icon(rgba: *const u8, width: u32, height: u32);
 }
 
+#[cfg(target_os = "macos")]
+pub fn place_settings_window(id: iced::window::Id) -> iced::Task<()> {
+    unsafe extern "C" {
+        fn fkmusic_place_settings(view: *mut std::ffi::c_void);
+    }
+    iced::window::run(id, |window| {
+        if let Ok(handle) = window.window_handle()
+            && let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            // iced runs this callback on the window thread while the view is alive.
+            unsafe { fkmusic_place_settings(appkit.ns_view.as_ptr()) };
+        }
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolStatus {
     pub available: bool,
@@ -63,44 +78,10 @@ pub fn apply_runtime_icon(variant: IconVariant) {
     }
 }
 
-/// On Linux, keeps already-installed launcher icons in sync when the user changes icon color.
 #[cfg(target_os = "linux")]
-pub fn sync_installed_icon(variant: IconVariant) {
-    let Ok(data) = data_dir() else {
-        return;
-    };
-    let Some(user_data) = data.parent() else {
-        return;
-    };
-    let hicolor = user_data.join("icons/hicolor");
-    let icon_128 = hicolor.join(format!("128x128/apps/{APP_ID}.png"));
-    let icon_256 = hicolor.join(format!("256x256/apps/{APP_ID}.png"));
-    if !icon_128.is_file() && !icon_256.is_file() {
-        return;
-    }
-    let logo = icon::rendered_logo(variant);
-    let mut updated = false;
-    if icon_128.is_file() {
-        let resized = image::imageops::resize(logo, 128, 128, FilterType::CatmullRom);
-        updated |= resized.save(&icon_128).is_ok();
-    }
-    if icon_256.is_file() {
-        updated |= logo.save(&icon_256).is_ok();
-    }
-    if updated {
-        let _ = Command::new("gtk-update-icon-cache")
-            .arg("-f")
-            .arg("-t")
-            .arg(&hicolor)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn sync_installed_icon(_variant: IconVariant) {}
+mod launcher;
+#[cfg(target_os = "linux")]
+pub use launcher::sync_installed_icon;
 
 pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
@@ -181,9 +162,22 @@ fn ffmpeg_program() -> PathBuf {
 
 fn check_python_tool(override_variable: &str, service: &str, module: &str) -> ToolStatus {
     let binary = python(override_variable, service);
-    let snippet = format!("import sys, {module}; print(sys.version.split()[0])");
-    let output = Command::new(&binary)
-        .args(["-c", &snippet])
+    let mut command = Command::new(&binary);
+    if module == "vkpymusic" {
+        command.args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../scripts/vk_bridge.py"),
+            "--check",
+        ]);
+    } else {
+        command.args([
+            "-c",
+            &format!("import sys, {module}; print(sys.version.split()[0])"),
+        ]);
+    }
+    let output = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -203,7 +197,7 @@ fn check_python_tool(override_variable: &str, service: &str, module: &str) -> To
         }
         _ => ToolStatus {
             available: false,
-            detail: format!("Нет модуля {module} ({})", binary.display()),
+            detail: format!("Не удалось загрузить {module} ({})", binary.display()),
         },
     }
 }

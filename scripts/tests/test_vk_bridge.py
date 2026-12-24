@@ -1,3 +1,5 @@
+import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +13,21 @@ import vk_bridge
 class VkApiException(Exception):
     def __init__(self, **details):
         self.details = details
+
+
+class DiagnosticTest(unittest.TestCase):
+    def test_check_uses_disabled_logger_and_requires_client(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            package = Path(cwd, "vkpymusic")
+            package.mkdir()
+            (package / "__init__.py").write_text(
+                "import sys\nassert 'vkpymusic.utils.logger' in sys.modules\nService = vk_api = object()")
+            cmd = [sys.executable, "-S", "-c", Path(vk_bridge.__file__).read_text(), "--check"]
+            missing = subprocess.run(cmd, cwd=cwd, capture_output=True)
+            self.assertNotEqual(missing.returncode, 0)
+            (package / "client.py").write_text("VkMobileClient = object()")
+            result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), sys.version.split()[0])
 
 
 class AuthTest(unittest.TestCase):

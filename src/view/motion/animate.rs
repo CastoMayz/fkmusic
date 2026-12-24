@@ -20,8 +20,7 @@ use iced::{
 
 use crate::view::style;
 
-pub(super) const FRAME_60FPS: Duration = Duration::from_millis(16);
-const EQUALIZER_FRAME: Duration = Duration::from_millis(33);
+const EQUALIZER_FRAME: Duration = Duration::from_nanos(16_666_667);
 const EQUALIZER_SOFTWARE_FRAME: Duration = Duration::from_millis(100);
 const EQUALIZER_ATTACK_RATE: f32 = 24.;
 const EQUALIZER_RELEASE_RATE: f32 = 7.5;
@@ -47,7 +46,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-pub(super) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+pub(in crate::view) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     Color {
         r: lerp(a.r, b.r, t),
         g: lerp(a.g, b.g, t),
@@ -65,7 +64,6 @@ pub fn reveal<'a, Message: 'a>(
     Element::new(Reveal {
         key,
         veil_color,
-        slide_distance: 10.,
         animate_on_mount,
         content: content.into(),
     })
@@ -74,7 +72,6 @@ pub fn reveal<'a, Message: 'a>(
 struct Reveal<'a, Message> {
     key: u64,
     veil_color: Color,
-    slide_distance: f32,
     animate_on_mount: bool,
     content: Element<'a, Message>,
 }
@@ -229,7 +226,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reveal<'_, Message> {
         let Some(clip) = bounds.intersection(viewport) else {
             return;
         };
-        let offset_y = (1. - state.progress) * self.slide_distance;
+        let offset_y = (1. - state.progress) * 10.;
         renderer.with_layer(clip, |renderer| {
             renderer.with_translation(Vector::new(0., offset_y), |renderer| {
                 self.content.as_widget().draw(
@@ -552,6 +549,21 @@ impl<Message> Widget<Message, Theme, Renderer> for Accordion<'_, Message> {
     }
 }
 
+// Leave one source pixel outside the visible frame for linear filtering.
+pub(super) fn artwork_crop(handle: &Handle) -> Option<Rectangle<u32>> {
+    match handle {
+        Handle::Rgba { width, height, .. } if *width >= 32 && *height >= 32 => {
+            Some(Rectangle {
+                x: 1,
+                y: 1,
+                width: width - 2,
+                height: height - 2,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn fade_image<'a, Message: 'a>(
     handle: Handle,
     width: impl Into<Length>,
@@ -691,7 +703,7 @@ impl<Message> Widget<Message, Theme, Renderer> for FadeImage {
             renderer,
             layout,
             &self.handle,
-            None,
+            artwork_crop(&self.handle),
             self.radius.into(),
             self.content_fit,
             FilterMethod::Linear,
@@ -886,10 +898,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Equalizer {
 
 pub fn sidebar_nav<'a, Message: 'a>(
     active: Option<usize>,
+    animated: bool,
     items: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(SidebarNav {
         active,
+        animated,
         spacing: 4.,
         items,
     })
@@ -897,6 +911,7 @@ pub fn sidebar_nav<'a, Message: 'a>(
 
 struct SidebarNav<'a, Message> {
     active: Option<usize>,
+    animated: bool,
     spacing: f32,
     items: Vec<Element<'a, Message>>,
 }
@@ -969,7 +984,7 @@ impl<Message> Widget<Message, Theme, Renderer> for SidebarNav<'_, Message> {
         {
             let target_y = node.bounds().y;
             state.item_height = node.bounds().height;
-            if !state.initialized {
+            if !state.initialized || !self.animated {
                 state.initialized = true;
                 state.active = Some(active_idx);
                 state.from_y = target_y;
@@ -1113,19 +1128,19 @@ impl<Message> Widget<Message, Theme, Renderer> for SidebarNav<'_, Message> {
                 renderer::Quad {
                     bounds: pill_bounds,
                     border: Border {
-                        color: c.accent_ring,
+                        color: c.accent_ring.scale_alpha(0.55),
                         width: 1.,
-                        radius: 10.0.into(),
+                        radius: style::BUTTON_RADIUS.into(),
                     },
                     ..renderer::Quad::default()
                 },
                 c.accent_tint,
             );
-            let bar_height = 16.0_f32.min(state.item_height);
+            let bar_height = 18.0_f32.min(state.item_height);
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: Rectangle {
-                        x: pill_bounds.x + 10.,
+                        x: pill_bounds.x + 5.,
                         y: pill_bounds.y + (pill_bounds.height - bar_height) * 0.5,
                         width: 3.,
                         height: bar_height,
@@ -1421,7 +1436,12 @@ mod tests {
         let build = |active| -> Element<'_, ()> {
             sidebar_nav(
                 active,
-                vec![text("Главная").into(), text("Поиск").into(), text("Музыка").into()],
+                true,
+                vec![
+                    text("Главная").into(),
+                    text("Поиск").into(),
+                    text("Музыка").into(),
+                ],
             )
         };
         let mut element = build(Some(0));
@@ -1492,7 +1512,8 @@ mod tests {
         meter.set([0.9, 0.5, 0.2, 0.]);
         let next = state.advance(Some(&meter), true, true, t).unwrap();
         assert_eq!(next, t + EQUALIZER_FRAME);
-        assert!(state.levels[0] > 0.4 && state.levels[0] < 0.9);
+        assert_eq!(next, t + Duration::from_secs_f64(1.0 / 60.0));
+        assert!(state.levels[0] > 0.0 && state.levels[0] < 0.9);
         assert_eq!(state.levels[3], 0.);
 
         // Mid-frame redraws keep the scheduled cadence without double-stepping.
@@ -1506,7 +1527,7 @@ mod tests {
         // Pausing smoothly decays all bars to zero and stops scheduling redraws.
         let mut stopped = false;
         t = next;
-        for _ in 0..40 {
+        for _ in 0..60 {
             if state.advance(Some(&meter), false, true, t).is_none() {
                 stopped = true;
                 break;

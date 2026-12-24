@@ -113,7 +113,7 @@ impl App {
                     .playlist_items()
                     .iter()
                     .take(home_playlist_limit(
-                        self.window_size,
+                        self.page_size(),
                         !has_youtube && !has_soundcloud,
                     ))
             })
@@ -126,7 +126,7 @@ impl App {
                     .items()
                     .iter()
                     .take(home_playlist_limit(
-                        self.window_size,
+                        self.page_size(),
                         !has_vk && !has_soundcloud,
                     ))
             })
@@ -139,7 +139,7 @@ impl App {
                     .items()
                     .iter()
                     .take(home_playlist_limit(
-                        self.window_size,
+                        self.page_size(),
                         !has_vk && !has_youtube,
                     ))
             })
@@ -189,16 +189,16 @@ impl App {
         let has_soundcloud = self.accounts.soundcloud.is_some();
         let has_vk = self.source.has_vk_library();
         let home_yt_limit = home_track_limit(
-            self.window_size,
+            self.page_size(),
             has_vk || has_soundcloud || !self.accounts.playlists.items().is_empty(),
         );
         let home_sc_limit = home_track_limit(
-            self.window_size,
+            self.page_size(),
             has_vk || has_youtube || !self.accounts.soundcloud_playlists.items().is_empty(),
         );
         let limit = match self.page {
             Page::Home => home_track_limit(
-                self.window_size,
+                self.page_size(),
                 has_youtube
                     || has_soundcloud
                     || (has_vk
@@ -206,11 +206,10 @@ impl App {
                             || self.catalogue.playlist_loading())),
             ),
             Page::Playlists => {
-                let cols = playlist_grid_columns(self.window_size.width);
-                let visible_rows = ((self.window_size.height / PLAYLIST_CARD_ROW_HEIGHT).ceil()
-                    as usize
-                    + 1)
-                .max(3);
+                let cols = playlist_grid_columns(self.page_size().width);
+                let visible_rows =
+                    ((self.window_size.height / PLAYLIST_CARD_ROW_HEIGHT).ceil() as usize + 1)
+                        .max(3);
                 rows.max(visible_rows * cols) + cols
             }
             _ => rows.max(12) + 3,
@@ -285,14 +284,14 @@ impl App {
             }
             if has_soundcloud
                 || self
-                    .favorite_entries
+                    .ratings.rows().favorites
                     .iter()
                     .any(|track| track.is_soundcloud())
             {
                 extend_shelf(Platform::SoundCloud, home_sc_limit);
             }
         }
-        if browsing && self.page == Page::Music && page_limit > 0 {
+        if browsing && self.page == Page::Music && !self.dislikes.visible && page_limit > 0 {
             urls.extend(
                 self.music_tracks_for(self.library_source)
                     .iter()

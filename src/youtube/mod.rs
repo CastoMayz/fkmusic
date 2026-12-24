@@ -9,7 +9,10 @@ use std::{
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+};
 use url::Url;
 
 use crate::{
@@ -39,58 +42,86 @@ struct Reply<T> {
     error: Option<String>,
 }
 
-async fn request<T: DeserializeOwned>(request: Value) -> Result<T, String> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut command = Command::new(desktop::python("FKMUSIC_YOUTUBE_PYTHON", "youtube"));
-        #[cfg(target_os = "macos")]
-        {
-            let mut paths: Vec<_> = desktop::bundled_bin()
-                .into_iter()
-                .chain([PathBuf::from(desktop::HOMEBREW_BIN)])
-                .collect();
-            if let Some(path) = std::env::var_os("PATH") {
-                paths.extend(std::env::split_paths(&path));
-            }
-            if let Ok(path) = std::env::join_paths(paths) {
-                command.env("PATH", path);
-            }
+fn bridge_command() -> Command {
+    let mut command = Command::new(desktop::python("FKMUSIC_YOUTUBE_PYTHON", "youtube"));
+    #[cfg(target_os = "macos")]
+    {
+        let mut paths: Vec<_> = desktop::bundled_bin()
+            .into_iter()
+            .chain([PathBuf::from(desktop::HOMEBREW_BIN)])
+            .collect();
+        if let Some(path) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&path));
         }
-        let mut child = command
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                include_str!("../../scripts/youtube_bridge.py"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(
-                |_| "Не удалось запустить адаптер YouTube Music. Проверь зависимости в README.",
-            )?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or("Адаптер YouTube Music не открыл stdin")?;
+        if let Ok(path) = std::env::join_paths(paths) {
+            command.env("PATH", path);
+        }
+    }
+    command
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../scripts/youtube_bridge.py"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn request<T: DeserializeOwned>(request: Value) -> Result<T, String> {
+    bridge_request(request, None).await
+}
+
+// Keep one idle guest process. Concurrent preloads never block playback.
+// A cancelled request drops its child, so no later caller reads a stale reply.
+type IdleWorker = Mutex<Option<Child>>;
+
+async fn bridge_request<T: DeserializeOwned>(
+    request: Value,
+    worker: Option<&IdleWorker>,
+) -> Result<T, String> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut idle = worker.and_then(|slot| slot.lock().unwrap().take());
+        let mut child = match idle.take_if(|child| matches!(child.try_wait(), Ok(None))) {
+            Some(child) => child,
+            _ => {
+                let mut command = bridge_command();
+                if worker.is_some() {
+                    command.arg("--streams");
+                }
+                command.spawn().map_err(|_| "Не удалось запустить YouTube Music. Попробуй перезапустить плеер.")?
+            }
+        };
         let mut encoded = serde_json::to_vec(&request)
             .map_err(|_| "Не удалось подготовить запрос к YouTube Music")?;
         encoded.push(b'\n');
-        stdin
+        child.stdin.as_mut().ok_or("Не удалось подключиться к YouTube Music")?
             .write_all(&encoded)
             .await
-            .map_err(|_| "Не удалось передать запрос адаптеру YouTube Music")?;
-        drop(stdin);
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|_| "Адаптер YouTube Music не ответил")?;
-        if !output.status.success() {
-            return Err("Адаптер YouTube Music завершился с ошибкой".into());
-        }
-        let reply: Reply<T> = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "Неожиданный ответ адаптера YouTube Music")?;
+            .map_err(|_| "Не удалось отправить запрос в YouTube Music")?;
+        let reply: Reply<T> = if let Some(slot) = worker {
+            let mut line = Vec::new();
+            let stdout = child.stdout.as_mut().ok_or("YouTube Music не ответил")?;
+            BufReader::new(stdout)
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|_| "Не удалось получить ответ YouTube Music")?;
+            let reply = serde_json::from_slice(&line)
+                .map_err(|_| "Не удалось прочитать ответ YouTube Music")?;
+            *slot.lock().unwrap() = Some(child);
+            reply
+        } else {
+            let output = child.wait_with_output().await
+                .map_err(|_| "YouTube Music не ответил")?;
+            if !output.status.success() {
+                return Err("Не удалось завершить запрос к YouTube Music".into());
+            }
+            serde_json::from_slice(&output.stdout)
+                .map_err(|_| "Не удалось прочитать ответ YouTube Music")?
+        };
         reply.data.ok_or_else(|| {
             reply
                 .error
@@ -144,7 +175,7 @@ pub async fn browser_login() -> Result<Option<Connection>, String> {
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| "Не удалось запустить системный Python для окна входа")?;
+        .map_err(|_| "Не удалось открыть окно входа")?;
     finish_browser_login(output).await
 }
 
@@ -254,11 +285,7 @@ pub async fn set_song_like(headers: Value, id: String, liked: bool) -> Result<bo
     request(json!({"action":"song_like", "headers":headers, "id":id, "liked":liked})).await
 }
 
-pub async fn set_song_dislike(
-    headers: Value,
-    id: String,
-    disliked: bool,
-) -> Result<bool, String> {
+pub async fn set_song_dislike(headers: Value, id: String, disliked: bool) -> Result<bool, String> {
     request(json!({"action":"song_dislike", "headers":headers, "id":id, "disliked":disliked})).await
 }
 
@@ -344,13 +371,17 @@ pub async fn wave(
 
 #[derive(Default)]
 pub struct DirectPlayer {
+    worker: IdleWorker,
     visitor: Mutex<Option<(String, Instant)>>,
+    rejected: Mutex<Option<(String, Instant)>>,
 }
 
 #[derive(Deserialize)]
 struct DirectReply {
     urls: Vec<String>,
     visitor: Option<String>,
+    #[serde(default)]
+    needs_login: bool,
 }
 
 impl DirectPlayer {
@@ -364,8 +395,9 @@ impl DirectPlayer {
             .map(|(value, _)| value.clone());
         let reply = tokio::time::timeout(
             Duration::from_secs(3),
-            request::<DirectReply>(
+            bridge_request::<DirectReply>(
                 json!({"action": "resolve_direct", "id": id, "visitor": visitor}),
+                Some(&self.worker),
             ),
         )
         .await;
@@ -376,12 +408,38 @@ impl DirectPlayer {
             *self.visitor.lock().expect("YouTube guest session lock") =
                 Some((visitor, Instant::now()));
         }
+        if reply.needs_login {
+            *self.rejected.lock().expect("YouTube guest rejection lock") =
+                Some((id.to_owned(), Instant::now()));
+        }
         stream_addresses(reply.urls)
+    }
+
+    pub fn requires_login(&self, id: &str) -> bool {
+        self.rejected.lock().expect("YouTube guest rejection lock")
+            .as_ref()
+            .is_some_and(|(rejected, at)| rejected == id && at.elapsed() < Duration::from_secs(30))
+    }
+
+    pub async fn extract(&self, id: &str) -> Result<Vec<Url>, String> {
+        let addresses: Vec<String> =
+            bridge_request(json!({"action": "resolve", "id": id}), Some(&self.worker)).await?;
+        available_streams(addresses)
     }
 }
 
-pub async fn resolve(id: &str) -> Result<Vec<Url>, String> {
-    let addresses: Vec<String> = request(json!({"action": "resolve", "id": id})).await?;
+pub const GUEST_LOGIN_REQUIRED: &str = "YOUTUBE_GUEST_LOGIN_REQUIRED";
+
+pub async fn account_stream(id: &str, cookie: &str) -> Result<Vec<Url>, String> {
+    // A one-shot process keeps account data out of the reusable guest worker.
+    let addresses: Vec<String> = request(json!({
+        "action": "resolve_account", "id": id, "cookie": cookie,
+    }))
+    .await?;
+    available_streams(addresses)
+}
+
+fn available_streams(addresses: Vec<String>) -> Result<Vec<Url>, String> {
     let urls = stream_addresses(addresses);
     if urls.is_empty() {
         return Err("YouTube не вернул доступный аудиопоток".into());
@@ -403,4 +461,41 @@ fn stream_addresses(addresses: Vec<String>) -> Vec<Url> {
             .then_some(url)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_worker_reuses_process_and_rejects_account_requests() {
+        let player = DirectPlayer::default();
+        let pid = || {
+            player
+                .worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .id()
+                .unwrap()
+        };
+        let error = bridge_request::<Value>(json!({"action": "profile"}), Some(&player.worker))
+            .await
+            .unwrap_err();
+        assert!(error.contains("недоступен"));
+        let error = bridge_request::<Value>(
+            json!({"action": "resolve_account", "id": "test"}),
+            Some(&player.worker),
+        ).await.unwrap_err();
+        assert!(error.contains("недоступен"));
+        let first = pid();
+        assert!(player.resolve("bad").await.is_empty());
+        assert_eq!(pid(), first);
+        let mut child = player.worker.lock().unwrap().take().unwrap();
+        child.kill().await.unwrap();
+        *player.worker.lock().unwrap() = Some(child);
+        assert!(player.resolve("bad").await.is_empty());
+        assert_ne!(pid(), first);
+    }
 }

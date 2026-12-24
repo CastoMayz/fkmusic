@@ -13,7 +13,7 @@ use iced::{
 use crate::{
     app::{
         Message,
-        transition::{PageDirection as Direction, PageFrame as ActiveFrame},
+        transition::{PageFrame as ActiveFrame, PageMotion},
     },
     view::style,
 };
@@ -221,31 +221,72 @@ impl Widget<Message, Theme, Renderer> for Surfaces<'_> {
         let progress = frame.progress(now);
         let shift_back = (bounds.width * 0.18).min(120.);
 
-        let (under_el, under_tree, under_layout, under_x, dim_alpha, over_el, over_tree, over_layout, over_x) =
-            match frame.direction() {
-                Direction::Push => (
-                    outgoing,
-                    &tree.children[1],
-                    outgoing_layout,
-                    -progress * shift_back,
-                    progress * 0.42,
-                    &self.current,
-                    &tree.children[0],
-                    current_layout,
-                    (1. - progress) * bounds.width,
-                ),
-                Direction::Pop => (
-                    &self.current,
-                    &tree.children[0],
-                    current_layout,
-                    -(1. - progress) * shift_back,
-                    (1. - progress) * 0.42,
-                    outgoing,
-                    &tree.children[1],
-                    outgoing_layout,
-                    progress * bounds.width,
-                ),
-            };
+        let (
+            under_el,
+            under_tree,
+            under_layout,
+            under_x,
+            dim_alpha,
+            over_el,
+            over_tree,
+            over_layout,
+            over_x,
+        ) = match frame.motion() {
+            PageMotion::Fade => {
+                let (page, tree, layout) = if progress < 0.5 {
+                    (outgoing, &tree.children[1], outgoing_layout)
+                } else {
+                    (&self.current, &tree.children[0], current_layout)
+                };
+                renderer.with_layer(clip, |renderer| {
+                    page.as_widget().draw(
+                        tree,
+                        renderer,
+                        theme,
+                        style,
+                        layout,
+                        mouse::Cursor::Unavailable,
+                        &clip,
+                    );
+                });
+                renderer.with_layer(clip, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: clip,
+                            border: iced::Border::default().rounded(style::STAGE_RADIUS),
+                            ..renderer::Quad::default()
+                        },
+                        Color {
+                            a: 1. - (2. * progress - 1.).abs(),
+                            ..style::of(theme).bg
+                        },
+                    );
+                });
+                return;
+            }
+            PageMotion::Push => (
+                outgoing,
+                &tree.children[1],
+                outgoing_layout,
+                -progress * shift_back,
+                progress * 0.42,
+                &self.current,
+                &tree.children[0],
+                current_layout,
+                (1. - progress) * bounds.width,
+            ),
+            PageMotion::Pop => (
+                &self.current,
+                &tree.children[0],
+                current_layout,
+                -(1. - progress) * shift_back,
+                (1. - progress) * 0.42,
+                outgoing,
+                &tree.children[1],
+                outgoing_layout,
+                progress * bounds.width,
+            ),
+        };
 
         renderer.with_layer(clip, |renderer| {
             // Underlying receding / returning page.
@@ -265,6 +306,7 @@ impl Widget<Message, Theme, Renderer> for Surfaces<'_> {
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: clip,
+                        border: iced::Border::default().rounded(style::STAGE_RADIUS),
                         ..renderer::Quad::default()
                     },
                     Color {
@@ -296,6 +338,7 @@ impl Widget<Message, Theme, Renderer> for Surfaces<'_> {
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds,
+                        border: iced::Border::default().rounded(style::STAGE_RADIUS),
                         ..renderer::Quad::default()
                     },
                     c.bg,
@@ -359,10 +402,11 @@ mod tests {
     use iced::widget::text;
 
     #[tokio::test]
-    async fn push_and_pop_schedule_frames_and_stop_when_complete() {
+    async fn playlist_fade_schedules_frames_and_stops_when_complete() {
         let renderer = crate::view::test_renderer().await;
         let limits = Limits::new(Size::ZERO, Size::new(640., 400.));
-        let transition: PageTransition<()> = PageTransition::push(OutgoingPage::Page(Page::Playlists));
+        let transition: PageTransition<()> =
+            PageTransition::fade(OutgoingPage::Page(Page::Playlists));
         let (frame, _) = transition
             .map_active(Instant::now(), |_| Some(()))
             .expect("active frame");

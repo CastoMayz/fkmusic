@@ -4,6 +4,22 @@
 #import <stdint.h>
 #import <string.h>
 
+void fkmusic_place_settings(void *viewPtr) {
+    NSView *view = (__bridge NSView *)viewPtr;
+    NSWindow *window = view.window;
+    NSScreen *screen = NSScreen.mainScreen ?: window.screen;
+    if (!window || !screen) return;
+
+    // Include the title bar and leave room for the menu bar and Dock.
+    NSRect area = screen.visibleFrame;
+    NSRect frame = window.frame;
+    frame.size.width = MIN(frame.size.width, NSWidth(area));
+    frame.size.height = MIN(frame.size.height, NSHeight(area));
+    frame.origin.x = NSMidX(area) - NSWidth(frame) / 2;
+    frame.origin.y = NSMidY(area) - NSHeight(frame) / 2;
+    [window setFrame:frame display:YES];
+}
+
 typedef void (*fkmusic_media_callback_t)(int32_t action, double value);
 
 static fkmusic_media_callback_t g_media_callback = NULL;

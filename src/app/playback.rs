@@ -25,12 +25,34 @@ use super::{
     transition::{PlayerTransition, TrackSlide},
 };
 
-type PreparedStreamResult = Result<(Vec<url::Url>, Option<Track>), String>;
+const REFRESH_WINDOW: Duration = Duration::from_secs(18);
+
+/// A cancelled worker may still have messages queued in iced.
+#[derive(Default)]
+pub(super) struct StreamSession {
+    generation: u64,
+    worker: Option<Handle>,
+}
+
+impl StreamSession {
+    pub(super) fn generation(&self) -> u64 { self.generation }
+
+    fn cancel(&mut self) {
+        if let Some(task) = self.worker.take() { task.abort(); }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn finish(&mut self, id: u64) -> bool {
+        if id != self.generation { return false; }
+        self.worker = None;
+        true
+    }
+}
 
 pub(super) struct StreamPreparation {
     track: Track,
     requested: Instant,
-    ready: oneshot::Receiver<PreparedStreamResult>,
+    ready: oneshot::Receiver<Option<Track>>,
     _task: Handle,
 }
 
@@ -240,7 +262,7 @@ impl App {
                 duration: Duration::from_secs(track.seconds.into()),
             }
         });
-        let busy_auth = self.restoring_session || self.forgetting_session;
+        let busy_auth = self.login.busy();
         MediaState {
             status,
             buffering: self.audio.as_ref().is_some_and(Audio::buffering),
@@ -259,7 +281,7 @@ impl App {
                 && self
                     .player_track()
                     .is_some_and(|track| track.seconds > 0),
-            volume: f64::from(self.volume),
+            volume: f64::from(self.levels.volume),
             shuffle: self.queue.shuffle(),
             loop_status: match self.queue.repeat() {
                 Repeat::Off => LoopStatus::None,
@@ -292,7 +314,7 @@ impl App {
                     LoopStatus::Track => Repeat::One,
                     LoopStatus::Playlist => Repeat::All,
                 };
-                self.queue.set_repeat(repeat);
+                self.queue.change_repeat(crate::queue::RepeatChange::Set(repeat));
                 Task::none()
             }
             MediaEvent::Play
@@ -303,7 +325,7 @@ impl App {
             | MediaEvent::Next
             | MediaEvent::SeekOffset(_)
             | MediaEvent::SetPosition(_)
-                if self.restoring_session || self.forgetting_session =>
+                if self.login.busy() =>
             {
                 Task::none()
             }
@@ -421,18 +443,70 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn commit_seek(&mut self) -> Task<Message> {
+        if let Some(position) = self.seek_preview.take() {
+            let position = Duration::from_secs_f32(position);
+            if let (Some(track), Some(audio)) = (self.track.clone(), &self.audio) {
+                if audio.seek_buffered(position) {
+                    self.media_seek_generation = self.media_seek_generation.wrapping_add(1);
+                    self.checkpoint_playback(true);
+                    return Task::none();
+                }
+                let paused = audio.paused();
+                let hover = self.seek_hover;
+                let task = self.play(track, position, paused, None);
+                self.seek_hover = hover;
+                return task;
+            }
+            if let Some(saved) = self.last_playback.as_ref() {
+                let duration = Duration::from_secs(saved.track.seconds.into());
+                self.media_seek_generation = self.media_seek_generation.wrapping_add(1);
+                self.save_playback(LastPlayback::new(
+                    saved.track.clone(),
+                    position.min(duration.saturating_sub(Duration::from_millis(100))),
+                    saved.collection.clone(),
+                ));
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn poll_playback(&mut self) -> Task<Message> {
+        if self.stream.worker.is_none()
+            && let Some(result) = self.audio.as_mut().and_then(Audio::completion)
+        {
+            return match result {
+                Ok(()) => self.next(true),
+                Err(error) => self.handle_stream_error(error),
+            };
+        }
+        self.prepare_adjacent_streams()
+    }
+
+    pub(super) fn stream_ended(&mut self, id: u64, result: Result<(), String>) -> Task<Message> {
+        if !self.stream.finish(id) { return Task::none(); }
+        if let Err(error) = result {
+            let error = match &mut self.audio {
+                Some(audio) => match audio.defer_stream_error(error) {
+                    Ok(()) => return Task::none(),
+                    Err(error) => error,
+                },
+                None => error,
+            };
+            return self.handle_stream_error(error);
+        }
+        Task::none()
+    }
+
     pub(super) fn stop(&mut self) {
         self.checkpoint_playback(true);
-        if let Some(task) = self.stream_task.take() {
-            task.abort();
-        }
+        self.stream.cancel();
         self.audio = None;
         self.track = None;
         self.track_slide = None;
         self.playback_collection = None;
         self.seek_preview = None;
         self.seek_hover = None;
-        self.playback_generation = self.playback_generation.wrapping_add(1);
     }
 
     pub(super) fn save_playback(&mut self, saved: LastPlayback) {
@@ -444,16 +518,14 @@ impl App {
     }
 
     pub(super) fn set_volume(&mut self, volume: f32) {
-        let state = SavedVolume::new(volume, self.last_audible_volume);
-        self.volume = state.volume;
-        self.last_audible_volume = state.last_audible;
+        self.levels = SavedVolume::new(volume, self.levels.last_audible);
         if let Some(audio) = &self.audio {
-            audio.volume(self.volume);
+            audio.volume(self.levels.volume);
         }
     }
 
     pub(super) fn persist_volume(&mut self) {
-        let current = SavedVolume::new(self.volume, self.last_audible_volume);
+        let current = self.levels;
         if self.saved_volume == current {
             return;
         }
@@ -671,7 +743,7 @@ impl App {
             .previous_track()
             .filter(|prev| next.as_ref().is_none_or(|n| !n.same(prev)))
             .cloned();
-        let near_end = audio.remaining() <= Duration::from_secs(18);
+        let near_end = audio.remaining() <= REFRESH_WINDOW;
         let next_task = self.prepare_slot(true, next, near_end);
         let prev_task = self.prepare_slot(false, previous, false);
         Task::batch([next_task, prev_task])
@@ -691,6 +763,7 @@ impl App {
             }
             return Task::none();
         };
+        let can_play = self.can_play(&target);
         let slot = if is_next {
             &mut self.preparations.next
         } else {
@@ -702,8 +775,19 @@ impl App {
         }) {
             return Task::none();
         }
-        *slot = None;
-        if !self.can_play(&target) || !self.source.cached_stream(&target).is_empty() {
+        // Keep a usable address for manual skips while refreshing for autoplay.
+        let minimum = if refresh_near_end {
+            REFRESH_WINDOW
+        } else {
+            Duration::ZERO
+        };
+        if !can_play || !self.source.cached_stream_for(&target, minimum).is_empty() {
+            if !can_play || slot
+                .as_ref()
+                .is_some_and(|pending| !pending.track.same(&target))
+            {
+                *slot = None;
+            }
             return Task::none();
         }
         let requested_track = target.clone();
@@ -712,21 +796,21 @@ impl App {
         let (task, handle) = Task::perform(
             async move {
                 let direct = source.direct_stream(&requested_track).await;
-                let result = if direct.is_empty() {
-                    source.resolve(requested_track).await
+                // Source owns URL expiry. Never replay a second copy from an old slot.
+                let metadata = if direct.is_empty() {
+                    source
+                        .resolve_for_playback(requested_track, None)
+                        .await
+                        .ok()
+                        .and_then(|(_, details)| details)
                 } else {
-                    Ok((direct, None))
+                    None
                 };
-                let _ = ready.send(result);
+                let _ = ready.send(metadata);
             },
             |()| Message::StreamPrepared,
         )
         .abortable();
-        let slot = if is_next {
-            &mut self.preparations.next
-        } else {
-            &mut self.preparations.previous
-        };
         *slot = Some(StreamPreparation {
             track: target,
             requested: Instant::now(),
@@ -970,7 +1054,7 @@ impl App {
                 exclude_ids.push(entry.id.clone());
             }
         }
-        for disliked in &self.disliked_entries {
+        for disliked in self.ratings.rows().dislikes {
             if (wave_source.is_fk() || WaveSource::from(disliked.track.platform()) == wave_source)
                 && seen_ids.insert(disliked.track.id.clone())
             {
@@ -986,7 +1070,7 @@ impl App {
                     exclude_keys.insert(entry.canonical.clone());
                 }
             }
-            for queued in self.queue.tracks() {
+            for queued in self.queue.tracks().chain(self.player_track()) {
                 exclude_keys.insert(queued.vk_key());
                 let key = canonical_track_key(queued);
                 if !key.is_empty() {
@@ -999,6 +1083,15 @@ impl App {
                 .as_ref()
                 .and_then(|library| library.wave_taste().ok())
                 .unwrap_or_default();
+            let previous_track = if start {
+                self.player_track()
+            } else {
+                self.queue
+                    .tracks()
+                    .last()
+                    .or_else(|| self.player_track())
+            }
+            .cloned();
             let request = UnifiedWaveRequest {
                 seed: requested_seed,
                 options,
@@ -1010,7 +1103,7 @@ impl App {
                 exclude_ids,
                 known_library_keys,
                 taste,
-                priority: vec![Platform::Vk, Platform::YouTube, Platform::SoundCloud],
+                previous_track,
             };
             let (task, handle) = Task::perform(
                 async move { crate::source::wave::generate(&source, request).await },
@@ -1062,7 +1155,7 @@ impl App {
         let result = result.and_then(|mut tracks| {
             let mut batch_seen: Vec<SeenTrack> = Vec::new();
             tracks.retain(|track| {
-                if self.is_disliked(track)
+                if self.ratings.dislikes_track(track)
                     || track_blocked_from_wave(track, &taste)
                     || self.mix.seen.iter().any(|seen| seen.matches(track))
                     || batch_seen.iter().any(|seen| seen.matches(track))
@@ -1088,7 +1181,7 @@ impl App {
             }
             if tracks.is_empty() {
                 Err(format!(
-                    "{} не предложил новых треков.",
+                    "{} — пока нет новых треков.",
                     wave_source.wave_label()
                 ))
             } else {
@@ -1134,6 +1227,23 @@ impl App {
         !track.platform().is_vk() || self.source.online()
     }
 
+    pub(super) fn handle_stream_error(&mut self, error: String) -> Task<Message> {
+        let failed = self.track.as_ref().map(|track| track.title.clone());
+        let platform = self.track.as_ref().map(Track::platform);
+        self.stop();
+        self.queue.discard_current();
+        if let Some(track) = self.advance_playable(false) {
+            let task = self.play(track, Duration::ZERO, false, Some(SkipDirection::Forward));
+            if self.audio.is_some() && let Some(failed) = failed {
+                self.note(format!("Не удалось включить «{failed}»"));
+            }
+            return task;
+        }
+        self.clear_mix();
+        self.fail(playback_error(&error, platform));
+        Task::none()
+    }
+
     pub(super) fn play(
         &mut self,
         track: Track,
@@ -1174,7 +1284,7 @@ impl App {
             match Audio::demo(
                 track.id.parse().unwrap_or_default(),
                 offset,
-                self.volume,
+                self.levels.volume,
                 output,
                 device,
             ) {
@@ -1189,21 +1299,21 @@ impl App {
                         self.media_seek_generation = self.media_seek_generation.wrapping_add(1);
                     }
                 }
-                Err(error) => self.fail(error),
+                Err(_) => self.fail(OUTPUT_ERROR),
             }
             return Task::none();
         }
-        let (audio, input) = match Audio::streaming(duration, offset, self.volume, output, device) {
+        let (audio, input) = match Audio::streaming(duration, offset, self.levels.volume, output, device) {
             Ok(stream) => stream,
-            Err(error) => {
-                self.fail(error);
+            Err(_) => {
+                self.fail(OUTPUT_ERROR);
                 return Task::none();
             }
         };
         if paused {
             audio.toggle();
         }
-        let generation = self.playback_generation;
+        let generation = self.stream.generation();
         let source = self.source.clone();
         self.track = Some(track.clone());
         self.track_slide = outgoing.map(TrackSlide::new);
@@ -1211,6 +1321,12 @@ impl App {
         if restarting_same || !offset.is_zero() {
             self.media_seek_generation = self.media_seek_generation.wrapping_add(1);
         }
+        let youtube_cookie = if track.is_youtube() {
+            self.youtube_headers()
+                .and_then(|headers| headers["cookie"].as_str().map(str::to_owned))
+        } else {
+            None
+        };
         let (task, handle) = Task::run(
             iced::stream::channel(
                 2,
@@ -1223,7 +1339,7 @@ impl App {
                             let cached = source.cached_stream(&track);
                             if !cached.is_empty() {
                                 if let Some(mut pending) = preparation.take()
-                                    && let Ok(Ok((_, Some(details)))) = pending.ready.try_recv()
+                                    && let Ok(Some(details)) = pending.ready.try_recv()
                                 {
                                     let _ = messages
                                         .send(Message::TrackDetails(generation, details))
@@ -1232,13 +1348,14 @@ impl App {
                                 return cached;
                             }
                             if let Some(mut pending) = preparation.take()
-                                && let Ok(Ok((urls, metadata))) = (&mut pending.ready).await
+                                && let Ok(metadata) = (&mut pending.ready).await
                             {
                                 if let Some(details) = metadata {
                                     let _ = messages
                                         .send(Message::TrackDetails(generation, details))
                                         .await;
                                 }
+                                let urls = source.cached_stream(&track);
                                 if !urls.is_empty() {
                                     return urls;
                                 }
@@ -1250,8 +1367,10 @@ impl App {
                         let source = source.clone();
                         let track = track.clone();
                         let mut messages = messages.clone();
+                        let cookie = youtube_cookie.as_deref();
                         async move {
-                            let (addresses, metadata) = source.resolve(track).await?;
+                            let (addresses, metadata) =
+                                source.resolve_for_playback(track, cookie).await?;
                             if let Some(track) = metadata {
                                 let _ = messages
                                     .send(Message::TrackDetails(generation, track))
@@ -1273,7 +1392,7 @@ impl App {
             |message| message,
         )
         .abortable();
-        self.stream_task = Some(handle);
+        self.stream.worker = Some(handle);
         task
     }
 
@@ -1283,6 +1402,25 @@ impl App {
             .map(Audio::status_label)
             .unwrap_or_default()
     }
+}
+
+const OUTPUT_ERROR: &str = "Нет звука. Проверь устройство вывода в настройках";
+
+fn playback_error(error: &str, platform: Option<Platform>) -> String {
+    // Service replies can contain tool names, paths or URLs. Only show our own copy.
+    let reason = error.to_lowercase();
+    if let Some(platform) = platform
+        && (reason.contains("войди") || reason.contains("сохранённый вход"))
+    {
+        return format!("Войди в {} ещё раз, чтобы слушать музыку", platform.label());
+    }
+    if ["соединени", "сеть", "вовремя", "timeout", "timed out", "не ответил"]
+        .iter()
+        .any(|hint| reason.contains(hint))
+    {
+        return "Не удалось загрузить трек. Проверь подключение к интернету".into();
+    }
+    "Не удалось включить трек. Попробуй ещё раз позже".into()
 }
 
 fn rerank_soundcloud_wave(tracks: &mut Vec<Track>, taste: &WaveTaste) {
@@ -1325,4 +1463,80 @@ fn rerank_soundcloud_wave(tracks: &mut Vec<Track>, taste: &WaveTaste) {
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     tracks.extend(ranked.into_iter().map(|(_, _, track)| track));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        library::Library,
+        model::{YOUTUBE_OWNER, demo_tracks},
+    };
+
+    #[test]
+    fn playback_messages_keep_diagnostics_out_of_the_player() {
+        for diagnostic in [
+            "YouTube не отдал аудиопоток. Проверь доступ к YouTube и версию yt-dlp.",
+            "Не удалось запустить FFmpeg: /usr/bin/ffmpeg",
+            "https://example.org/audio?token=private",
+        ] {
+            assert_eq!(
+                playback_error(diagnostic, Some(Platform::YouTube)),
+                "Не удалось включить трек. Попробуй ещё раз позже"
+            );
+        }
+        assert!(playback_error("Сервер не ответил", None).contains("интернет"));
+        assert_eq!(
+            playback_error("Войди через Google ещё раз", Some(Platform::YouTube)),
+            "Войди в YouTube Music ещё раз, чтобы слушать музыку"
+        );
+    }
+
+    #[test]
+    fn late_failure_does_not_clear_the_next_stream() {
+        let mut app = App::new(true);
+        let old = app.stream.generation();
+        app.stop();
+        let (_task, worker) = Task::<Message>::none().abortable();
+        app.stream.worker = Some(worker);
+        drop(app.handle(Message::StreamEnded(old, Err("stale".into()))));
+        assert!(app.stream.worker.is_some());
+        assert!(!app.notice().is_some_and(|n| n.error));
+    }
+
+    #[test]
+    fn stream_failure_shows_a_short_message_when_the_queue_ends() {
+        let mut app = App::new(true);
+        let mut track = demo_tracks().remove(0);
+        track.owner = YOUTUBE_OWNER.into();
+        app.track = Some(track);
+        let _ = app.handle(Message::StreamEnded(
+            app.stream.generation(),
+            Err("YouTube не отдал аудиопоток. Проверь доступ к YouTube и версию yt-dlp.".into()),
+        ));
+        let notice = app.notice().unwrap();
+        assert!(notice.error);
+        assert_eq!(notice.text, "Не удалось включить трек. Попробуй ещё раз позже");
+    }
+
+    #[test]
+    fn refreshes_short_lived_url_only_near_transition() {
+        let mut app = App::with_library(false, Library::demo().map_err(|e| e.to_string()));
+        let mut track = demo_tracks().remove(0);
+        track.owner = YOUTUBE_OWNER.into();
+        app.source
+            .seed_youtube_stream(&track, Duration::from_secs(60));
+        let _fresh = app.prepare_slot(true, Some(track.clone()), true);
+        assert!(app.preparations.is_empty());
+
+        app.source
+            .seed_youtube_stream(&track, Duration::from_secs(5));
+        let _early = app.prepare_slot(true, Some(track.clone()), false);
+        assert!(app.preparations.is_empty());
+        let _refresh = app.prepare_slot(true, Some(track.clone()), true);
+        assert!(app.preparations.next.is_some());
+        assert!(!app.source.cached_stream(&track).is_empty());
+        let tick = app.prepare_slot(true, Some(track), true);
+        assert_eq!(tick.units(), 0);
+    }
 }

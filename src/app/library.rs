@@ -3,7 +3,7 @@ use iced::Task;
 use crate::{
     library::{Entry, FAVORITES},
     model::{
-        BrowseSource, FavoriteChange, Page, Platform, SearchKind, SearchResults, Track, VkPlaylist,
+        BrowseSource, Page, Platform, SearchKind, SearchResults, Track, VkPlaylist,
     },
     search::SearchSections,
 };
@@ -271,308 +271,6 @@ impl App {
         })
     }
 
-    pub(super) fn clear_vk_favorites(&mut self) {
-        if let Some(request) = self.vk_favorites.request.take() {
-            request.abort();
-        }
-        self.vk_favorites.generation = self.vk_favorites.generation.wrapping_add(1);
-        self.vk_favorites.dislike_generation = self.vk_favorites.dislike_generation.wrapping_add(1);
-        self.vk_favorites.confirmed.clear();
-    }
-
-    pub(super) fn is_vk_favorite(&self, track: &Track) -> bool {
-        if let Some((liked, _)) = self.favorite_confirmation(track) {
-            return *liked;
-        }
-        self.vk_library_match(track).is_some() || track.vk_liked == Some(true)
-    }
-
-    fn favorite_confirmation(&self, track: &Track) -> Option<&(bool, Option<String>)> {
-        self.vk_favorites
-            .confirmed
-            .get(&track.vk_key())
-            .or_else(|| {
-                self.vk_favorites
-                    .confirmed
-                    .get(track.release_id.as_deref()?)
-            })
-    }
-
-    fn vk_library_match(&self, track: &Track) -> Option<&Track> {
-        let tracks = &self.vk_library.listing.as_ref()?.tracks;
-        let key = track.vk_key();
-        tracks.iter().find(|saved| saved.same(track)).or_else(|| {
-            tracks.iter().find(|saved| {
-                saved.release_id.as_deref() == Some(&key)
-                    || track.release_id.as_ref().is_some_and(|release| {
-                        saved.release_id.as_ref() == Some(release) || saved.vk_key() == *release
-                    })
-            })
-        })
-    }
-
-    pub(super) fn vk_favorite(&mut self, mut track: Track, liked: bool) -> Task<Message> {
-        let Some(owner) = self.source.vk_owner() else {
-            return Task::none();
-        };
-        if let Some(previous) = self.vk_favorites.request.take() {
-            previous.abort();
-        }
-        // A queue row can predate the metadata received at playback start.
-        if let Some(current) = &self.track
-            && current.same(&track)
-        {
-            track.vk_liked = current.vk_liked.or(track.vk_liked);
-            track.release_id = current.release_id.clone().or(track.release_id);
-        }
-        let owned_copy = self
-            .vk_library_match(&track)
-            .filter(|saved| saved.owner == owner)
-            .map(Track::vk_key)
-            .or_else(|| {
-                self.favorite_confirmation(&track)
-                    .and_then(|(_, copy)| copy.clone())
-            });
-        self.vk_favorites.generation = self.vk_favorites.generation.wrapping_add(1);
-        let generation = self.vk_favorites.generation;
-        let requested = track.clone();
-        let source = self.source.clone();
-        let (task, handle) = Task::perform(
-            async move {
-                source
-                    .set_vk_favorite(requested, liked, owned_copy, owner)
-                    .await
-            },
-            move |result| Message::FavoriteResult(generation, track.clone(), result),
-        )
-        .abortable();
-        self.vk_favorites.request = Some(handle);
-        task
-    }
-
-    pub(super) fn vk_library_owned_keys(&self, track: &Track) -> Option<String> {
-        self.vk_library_match(track).map(Track::vk_key)
-    }
-
-    pub(super) fn is_suppressed_track(&self, track: &Track) -> bool {
-        self.suppressed_likes.contains(&track.vk_key())
-            || track
-                .release_id
-                .as_ref()
-                .is_some_and(|release| self.suppressed_likes.contains(release))
-    }
-
-    pub(super) fn is_vk_confirmed_unliked(&self, track: &Track) -> bool {
-        matches!(self.favorite_confirmation(track), Some((false, _)))
-    }
-
-    pub(super) fn apply_local_favorite(&mut self, track: &Track, liked: bool) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        if let Err(error) = library.set_favorite(track, liked) {
-            self.fail(format!("Ошибка избранного: {error}"));
-            return;
-        }
-        if liked {
-            let _ = library.set_suppressed_like(&track.vk_key(), false);
-            if let Some(release) = &track.release_id {
-                let _ = library.set_suppressed_like(release, false);
-            }
-            self.record_like_signal(track);
-        } else if let Some(release) = &track.release_id
-            && let Some((owner, id)) = release.split_once('_')
-        {
-            let _ = library.remove_favorite_key(owner, id);
-        }
-        self.refresh_library();
-    }
-
-    pub(super) fn set_suppressed_like(&mut self, key: &str, suppressed: bool) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        if library.set_suppressed_like(key, suppressed).is_ok() {
-            if suppressed {
-                self.suppressed_likes.insert(key.to_owned());
-            } else {
-                self.suppressed_likes.remove(key);
-            }
-        }
-    }
-
-    pub(super) fn remove_local_favorite_key(&mut self, key: &str) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        if let Some((owner, id)) = key.split_once('_') {
-            let _ = library.remove_favorite_key(owner, id);
-        }
-    }
-
-    pub(super) fn import_remote_favorites(&mut self, tracks: &[Track]) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        match library.import_favorites(tracks, &self.suppressed_likes) {
-            Ok(imported) if imported > 0 => self.refresh_library(),
-            Ok(_) => {}
-            Err(error) => self.fail(format!("Ошибка кэша избранного: {error}")),
-        }
-    }
-
-    pub(super) fn finish_favorite(
-        &mut self,
-        track: Track,
-        result: Result<FavoriteChange, String>,
-    ) -> Task<Message> {
-        self.vk_favorites.request = None;
-        if let Some(handle) = self.vk_library.request.take() {
-            handle.abort();
-        }
-        match result {
-            Ok(change) => {
-                let mut unliked_keys = Vec::new();
-                if !change.liked {
-                    for (confirmed_key, confirmation) in &mut self.vk_favorites.confirmed {
-                        if confirmation
-                            .1
-                            .as_ref()
-                            .is_some_and(|copy| change.removed.contains(copy))
-                        {
-                            *confirmation = (false, None);
-                            unliked_keys.push(confirmed_key.clone());
-                        }
-                    }
-                }
-                let keys: Vec<String> = std::iter::once(track.vk_key())
-                    .chain(track.release_id.clone())
-                    .chain(change.owned_copy.clone())
-                    .chain(change.removed.iter().cloned())
-                    .collect();
-                for key in &keys {
-                    self.vk_favorites
-                        .confirmed
-                        .insert(key.clone(), (change.liked, change.owned_copy.clone()));
-                }
-                if change.liked {
-                    self.record_like_signal(&track);
-                    for key in std::iter::once(track.vk_key()).chain(change.owned_copy.clone()) {
-                        self.set_suppressed_like(&key, false);
-                    }
-                } else {
-                    for key in keys.iter().chain(unliked_keys.iter()) {
-                        self.remove_local_favorite_key(key);
-                        self.set_suppressed_like(key, false);
-                    }
-                    if let Some(library) = &mut self.vk_library.listing {
-                        library.tracks.retain(|saved| {
-                            !saved.same(&track) && !change.removed.contains(&saved.vk_key())
-                        });
-                    }
-                    self.refresh_library();
-                }
-            }
-            Err(error) => {
-                if !self.local_favorites.contains(&track.vk_key()) {
-                    self.set_suppressed_like(&track.vk_key(), true);
-                    if let Some(release) = &track.release_id {
-                        self.set_suppressed_like(release, true);
-                    }
-                }
-                self.note(format!("Изменено локально (ВК: {error})"));
-            }
-        }
-        Task::none()
-    }
-
-    pub fn is_disliked(&self, track: &Track) -> bool {
-        self.disliked_keys.contains(&track.vk_key())
-            || track
-                .release_id
-                .as_ref()
-                .is_some_and(|release| self.disliked_keys.contains(release))
-    }
-
-    pub(super) fn apply_local_dislike(&mut self, track: &Track, disliked: bool) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        if let Err(error) = library.set_disliked(track, disliked) {
-            self.fail(format!("Ошибка дизлайка: {error}"));
-            return;
-        }
-        if !disliked && let Some(release) = &track.release_id {
-            let _ = library.remove_disliked_key(release);
-        }
-        self.refresh_library();
-    }
-
-    pub(super) fn remove_local_dislike_by_key(&mut self, key: &str) -> Option<Track> {
-        let track = self
-            .disliked_entries
-            .iter()
-            .find(|entry| entry.track_key == key)
-            .map(|entry| entry.track.clone())?;
-        if let Some(library) = &self.library {
-            if let Err(error) = library.remove_disliked_key(key) {
-                self.fail(format!("Ошибка дизлайка: {error}"));
-                return None;
-            }
-            if let Some(release) = &track.release_id {
-                let _ = library.remove_disliked_key(release);
-            }
-        }
-        self.refresh_library();
-        Some(track)
-    }
-
-    pub(super) fn clear_local_dislikes(&mut self) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        if let Err(error) = library.clear_disliked_tracks() {
-            self.fail(format!("Ошибка дизлайка: {error}"));
-            return;
-        }
-        self.refresh_library();
-    }
-
-    pub(super) fn vk_dislike(&self, mut track: Track, disliked: bool) -> Task<Message> {
-        let Some(owner) = self.source.vk_owner() else {
-            return Task::none();
-        };
-        if let Some(current) = &self.track
-            && current.same(&track)
-        {
-            track.release_id = current.release_id.clone().or(track.release_id);
-        }
-        let generation = self.vk_favorites.dislike_generation;
-        let requested = track.clone();
-        let source = self.source.clone();
-        Task::perform(
-            async move { source.set_vk_dislike(requested, disliked, owner).await },
-            move |result| Message::DislikeResult(generation, track.clone(), disliked, result),
-        )
-    }
-
-    pub(super) fn finish_vk_dislike(
-        &mut self,
-        _track: Track,
-        disliked: bool,
-        result: Result<bool, String>,
-    ) -> Task<Message> {
-        if let Err(error) = result {
-            let label = if disliked {
-                "Скрыто локально"
-            } else {
-                "Убрано локально"
-            };
-            self.note(format!("{label} (ВК: {error})"));
-        }
-        Task::none()
-    }
-
     pub(super) fn refresh_library(&mut self) {
         let Some(library) = &self.library else {
             return;
@@ -584,34 +282,27 @@ impl App {
         match (
             library.tracks(playlist),
             library.playlists(),
-            library.favorite_tracks(),
-            library.suppressed_likes(),
-            library.disliked_tracks(),
+            super::ratings::Ratings::load(library),
         ) {
-            (
-                Ok(entries),
-                Ok(playlists),
-                Ok(favorite_entries),
-                Ok(suppressed_likes),
-                Ok(disliked_entries),
-            ) => {
+            (Ok(entries), Ok(playlists), Ok(ratings)) => {
                 self.entries = entries;
                 self.playlists = playlists;
-                self.local_favorites = favorite_entries.iter().map(Track::vk_key).collect();
-                self.favorite_entries = favorite_entries;
-                self.suppressed_likes = suppressed_likes;
-                self.disliked_keys = disliked_entries
-                    .iter()
-                    .map(|entry| entry.track_key.clone())
-                    .collect();
-                self.disliked_entries = disliked_entries;
+                self.ratings = ratings;
             }
-            (Err(error), _, _, _, _)
-            | (_, Err(error), _, _, _)
-            | (_, _, Err(error), _, _)
-            | (_, _, _, Err(error), _)
-            | (_, _, _, _, Err(error)) => self.fail(format!("Ошибка библиотеки: {error}")),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => self.library_error("Не удалось загрузить библиотеку", error),
         }
+    }
+
+    pub(super) fn library_error(&mut self, action: &str, error: rusqlite::Error) {
+        eprintln!("{action}: {error}");
+        let hint = match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                "Библиотека занята. Попробуй ещё раз через несколько секунд."
+            }
+            Some(rusqlite::ErrorCode::DiskFull) => "Освободи место на диске и повтори попытку.",
+            _ => "Проверь доступ к папке данных приложения.",
+        };
+        self.fail(format!("{action}. {hint}"));
     }
 
     pub(super) fn library_change(&mut self, result: rusqlite::Result<()>, note: &str) {
@@ -620,7 +311,7 @@ impl App {
                 self.note(note);
                 self.refresh_library();
             }
-            Err(error) => self.fail(format!("Ошибка библиотеки: {error}")),
+            Err(error) => self.library_error("Не удалось сохранить изменения", error),
         }
     }
 }

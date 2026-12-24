@@ -20,7 +20,10 @@ use crate::{
 use super::{
     App, Message,
     catalogue::{Action as CatalogueAction, Detail, Target},
-    transition::{OutgoingPage, PageFrame, PlayerTransition, SlideClock},
+    transition::{
+        LocalPlaylistSnapshot, OutgoingPage, PageFrame, PageTransition, PlayerTransition,
+        SlideClock,
+    },
 };
 
 pub struct ServiceStatus {
@@ -42,8 +45,6 @@ pub struct PlaybackView<'a> {
     pub seek_preview: Option<f32>,
     pub seek_hover: Option<f32>,
     pub volume: f32,
-    pub status: &'a str,
-    pub error: bool,
     pub stream_status: String,
     pub slow_start_label: Option<String>,
     pub repeat: Repeat,
@@ -71,19 +72,19 @@ pub struct SettingsView<'a> {
     pub tab: SettingsTab,
     pub settings: &'a AppSettings,
     pub resolved_icon: IconVariant,
-    pub audio_devices: &'a [String],
+    pub audio_devices: &'a [crate::audio::OutputDevice],
     pub audio_devices_loading: bool,
     pub tray_available: bool,
     pub data_dir: Option<String>,
     pub artwork_cached: usize,
     pub environment: Option<&'a EnvironmentInfo>,
     pub checking_environment: bool,
-    pub disliked_tracks: &'a [DislikedTrack],
     pub notice: Option<(&'a str, bool)>,
 }
 
 pub struct AccountsView<'a> {
     pub vk_profile: Option<&'a AccountProfile>,
+    pub vk_auth_status: Option<&'a str>,
     pub vk_error: Option<&'a str>,
     pub youtube_profile: Option<&'a AccountProfile>,
     pub youtube_busy: bool,
@@ -137,6 +138,10 @@ pub struct WaveView<'a> {
 }
 
 pub struct MusicView<'a> {
+    pub disliked_tracks: &'a [DislikedTrack],
+    pub show_dislikes: bool,
+    pub removing: bool,
+    pub dislike_notice: Option<&'static str>,
     pub source: BrowseSource,
     pub fk_tracks: Vec<Track>,
     pub vk_loaded: bool,
@@ -192,13 +197,41 @@ pub struct LibraryView<'a> {
     pub prompt: Option<&'a PlaylistPrompt>,
 }
 
+impl LocalPlaylistSnapshot {
+    pub fn view(&self) -> (i64, LibraryView<'_>) {
+        (
+            self.id,
+            LibraryView {
+                available: true,
+                query: &self.query,
+                entries: self.entries.iter().collect(),
+                playlists: self.playlist.as_slice(),
+                new_playlist_name: "",
+                prompt: self.prompt.as_ref(),
+            },
+        )
+    }
+}
+
 impl App {
+    pub fn sleep_timer_remaining(&self) -> Option<(u8, Duration)> {
+        self.sleep_timer
+            .map(|(minutes, deadline)| (minutes, deadline.saturating_duration_since(Instant::now())))
+    }
+
     pub fn is_settings_window(&self, id: iced::window::Id) -> bool {
         self.settings_ui.window == Some(id)
     }
 
-    pub fn window_size(&self) -> iced::Size {
-        self.window_size
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.settings.sidebar_collapsed
+    }
+
+    pub fn page_size(&self) -> iced::Size {
+        iced::Size::new(
+            super::transition::page_content_width(self.window_size.width, self.sidebar_width()),
+            self.window_size.height,
+        )
     }
 
     pub fn page(&self) -> Page {
@@ -251,7 +284,6 @@ impl App {
             artwork_cached: self.artwork.cached_count(),
             environment: self.settings_ui.environment.as_ref(),
             checking_environment: self.settings_ui.checking_environment,
-            disliked_tracks: &self.disliked_entries,
             notice: self
                 .settings_ui
                 .notice
@@ -352,6 +384,10 @@ impl App {
         ))
     }
 
+    pub fn notice(&self) -> Option<&super::Notice> {
+        self.notice.as_ref()
+    }
+
     pub fn playback_view(&self) -> PlaybackView<'_> {
         PlaybackView {
             track: self.player_track(),
@@ -362,9 +398,7 @@ impl App {
             position: self.player_position(),
             seek_preview: self.seek_preview,
             seek_hover: self.seek_hover,
-            volume: self.volume,
-            status: &self.status,
-            error: self.error,
+            volume: self.levels.volume,
             stream_status: self.stream_status(),
             slow_start_label: self
                 .audio
@@ -373,8 +407,7 @@ impl App {
             repeat: self.queue.repeat(),
             shuffle: self.queue.shuffle(),
             can_toggle: self.player_track().is_some()
-                && !self.restoring_session
-                && !self.forgetting_session,
+                && !self.login.busy(),
             can_stop: self.track.is_some() || self.mix.request.is_some(),
             can_previous: self.queue.can_go_back() || self.track.is_some(),
             can_next: self.can_next(),
@@ -401,8 +434,10 @@ impl App {
     }
 
     pub fn accounts_view(&self) -> AccountsView<'_> {
+        let prompt = self.login.prompt();
         AccountsView {
             vk_profile: self.accounts.vk_profile.as_ref(),
+            vk_auth_status: self.accounts.vk_auth_status.as_deref(),
             vk_error: self.accounts.vk_error.as_deref(),
             youtube_profile: self.accounts.youtube.as_ref().map(|yt| &yt.profile),
             youtube_busy: self.accounts.youtube_busy,
@@ -414,23 +449,23 @@ impl App {
             soundcloud_error: self.accounts.soundcloud_error.as_deref(),
             soundcloud_restore_failed: self.accounts.soundcloud_restore_failed,
             soundcloud_forget_failed: self.accounts.soundcloud_forget_failed,
-            restoring_session: self.restoring_session,
-            forgetting_session: self.forgetting_session,
-            forget_failed: self.forget_failed,
-            auth_in_progress: self.auth.is_some(),
-            challenge: self.challenge.as_deref(),
-            qr_code: self.qr_code.as_ref(),
-            qr_expires: self.qr_expires,
-            username: &self.username,
-            password: &self.password,
-            answer: &self.answer,
+            restoring_session: prompt.restoring_session,
+            forgetting_session: prompt.forgetting_session,
+            forget_failed: prompt.forget_failed,
+            auth_in_progress: self.login.active(),
+            challenge: prompt.challenge,
+            qr_code: prompt.qr_code,
+            qr_expires: prompt.qr_expires,
+            username: prompt.username,
+            password: prompt.password,
+            answer: prompt.answer,
         }
     }
 
     pub fn is_mixed_track_list(&self) -> bool {
         matches!(self.player_screen, PlayerScreen::Queue { .. })
             || matches!(self.page, Page::Library(_))
-            || (self.page == Page::Music && self.library_source.is_fk())
+            || (self.page == Page::Music && (self.dislikes.visible || self.library_source.is_fk()))
             || (self.page == Page::Search && self.search_source.is_fk())
     }
 
@@ -506,6 +541,10 @@ impl App {
             Vec::new()
         };
         MusicView {
+            disliked_tracks: self.ratings.rows().dislikes,
+            show_dislikes: self.dislikes.visible,
+            removing: self.dislikes.removing(),
+            dislike_notice: self.dislikes.notice,
             source: self.library_source,
             fk_tracks,
             vk_loaded: self.vk_library.listing.is_some(),
@@ -576,5 +615,18 @@ impl App {
             new_playlist_name: &self.playlist_name,
             prompt: self.playlist_prompt.as_ref(),
         }
+    }
+
+    pub(super) fn exit_local_playlist(&self, id: i64) -> Option<PageTransition<Detail>> {
+        self.settings.animations.then(|| {
+            let snapshot = LocalPlaylistSnapshot {
+                id,
+                query: self.library_query.clone(),
+                playlist: self.playlists.iter().find(|(key, _)| *key == id).cloned(),
+                entries: self.filtered_entries().cloned().collect(),
+                prompt: self.playlist_prompt.clone(),
+            };
+            PageTransition::fade(OutgoingPage::LocalPlaylist(Box::new(snapshot)))
+        })
     }
 }

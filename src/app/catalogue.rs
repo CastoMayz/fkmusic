@@ -20,6 +20,10 @@ pub enum Target {
 }
 
 impl Target {
+    fn is_playlist(&self) -> bool {
+        matches!(self, Self::Playlist(_))
+    }
+
     pub fn platform(&self) -> Platform {
         match self {
             Self::Playlist(playlist) => playlist.platform(),
@@ -341,6 +345,12 @@ impl App {
         }
         match action {
             Action::Open(target) => {
+                let fade = target.is_playlist()
+                    || self.page == Page::Detail
+                        && self
+                            .catalogue
+                            .detail()
+                            .is_some_and(|detail| detail.target.is_playlist());
                 let outgoing = if self.page == Page::Detail {
                     if let Some(entry) = self.catalogue.details.last_mut() {
                         if let (Target::Playlist(next), Target::Playlist(current)) =
@@ -380,7 +390,11 @@ impl App {
                     .push(DetailEntry::new(Detail::new(target)));
                 self.catalogue.nav_generation = self.catalogue.nav_generation.wrapping_add(1);
                 if self.player_transition.is_none() {
-                    self.page_transition = Some(PageTransition::push(outgoing));
+                    self.page_transition = Some(if fade {
+                        PageTransition::fade(outgoing)
+                    } else {
+                        PageTransition::push(outgoing)
+                    });
                 }
                 return Task::batch([self.catalogue_scroll(0.), self.load_catalogue_detail()]);
             }
@@ -389,9 +403,17 @@ impl App {
                     entry.cancel();
                     self.catalogue.generation = self.catalogue.generation.wrapping_add(1);
                     self.catalogue.nav_generation = self.catalogue.nav_generation.wrapping_add(1);
-                    self.page_transition = Some(PageTransition::pop(OutgoingPage::Detail(
-                        Box::new(entry.detail),
-                    )));
+                    let fade = entry.detail.target.is_playlist()
+                        || self
+                            .catalogue
+                            .detail()
+                            .is_some_and(|detail| detail.target.is_playlist());
+                    let outgoing = OutgoingPage::Detail(Box::new(entry.detail));
+                    self.page_transition = Some(if fade {
+                        PageTransition::fade(outgoing)
+                    } else {
+                        PageTransition::pop(outgoing)
+                    });
                 }
                 if self.catalogue.details.is_empty() {
                     let origin = self.catalogue.origin.take().unwrap_or(Page::Home);

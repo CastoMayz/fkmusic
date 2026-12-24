@@ -18,10 +18,12 @@ url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 iced = { version = "0.14", default-features = false, features = ["wayland", "x11"] }
+tempfile = "3"
 ksni = "0.3.8"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6"
 security-framework = "3.7"
 security-framework-sys = "2"
 tray-icon = { version = "0.28", default-features = false }

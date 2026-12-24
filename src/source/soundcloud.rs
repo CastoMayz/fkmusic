@@ -91,29 +91,29 @@ async fn request<T: DeserializeOwned>(mut payload: Value) -> Result<T, String> {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| {
-                "Не удалось запустить адаптер SoundCloud. Проверь Python-зависимости в README."
+                "Не удалось запустить SoundCloud. Попробуй перезапустить плеер."
             })?;
         let mut stdin = child
             .stdin
             .take()
-            .ok_or("Адаптер SoundCloud не открыл stdin")?;
+            .ok_or("Не удалось отправить запрос в SoundCloud")?;
         let mut encoded = serde_json::to_vec(&payload)
             .map_err(|_| "Не удалось подготовить запрос к SoundCloud")?;
         encoded.push(b'\n');
         stdin
             .write_all(&encoded)
             .await
-            .map_err(|_| "Не удалось передать запрос адаптеру SoundCloud")?;
+            .map_err(|_| "Не удалось отправить запрос в SoundCloud")?;
         drop(stdin);
         let output = child
             .wait_with_output()
             .await
-            .map_err(|_| "Адаптер SoundCloud не ответил")?;
+            .map_err(|_| "SoundCloud не ответил. Повтори попытку.")?;
         if !output.status.success() {
-            return Err("Адаптер SoundCloud завершился с ошибкой".into());
+            return Err("Не удалось получить ответ SoundCloud. Повтори попытку.".into());
         }
         let reply: Reply<T> = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "Неожиданный ответ адаптера SoundCloud")?;
+            .map_err(|_| "Не удалось прочитать ответ SoundCloud")?;
         store_client_id(reply.client_id);
         reply.data.ok_or_else(|| {
             reply
@@ -152,7 +152,7 @@ pub(super) async fn browser_login() -> Result<Option<Connection>, String> {
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| "Не удалось запустить системный Python для окна входа")?;
+        .map_err(|_| "Не удалось открыть окно входа")?;
     if !output.status.success() || output.stdout.len() > 256 * 1024 {
         return Err("Окно входа SoundCloud завершилось с ошибкой".into());
     }
@@ -174,7 +174,7 @@ pub(super) async fn browser_login() -> Result<Option<Connection>, String> {
 
 pub(super) async fn connect(raw: String) -> Result<Connection, String> {
     if raw.trim().is_empty() || raw.len() > 256 * 1024 {
-        return Err("Скопируй cookie oauth_token или заголовок Authorization из SoundCloud".into());
+        return Err("Скопируй значение oauth_token по инструкции выше и повтори импорт.".into());
     }
     request(json!({"action": "connect", "raw": raw})).await
 }

@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use crate::model::{Page, PlayerScreen, SkipDirection};
+use crate::{
+    library::Entry,
+    model::{Page, PlayerScreen, PlaylistPrompt, SkipDirection},
+};
 
 pub const TRACK_ROW_HEIGHT: f32 = 60.;
 pub const PLAYLIST_CARD_WIDTH: f32 = 180.;
@@ -8,27 +11,60 @@ pub const PLAYLIST_COVER_SIZE: f32 = 156.;
 pub const PLAYLIST_CARD_SPACING: f32 = 12.;
 pub const PLAYLIST_CARD_ROW_HEIGHT: f32 = 240.;
 
-const SIDEBAR_WIDTH: f32 = 228.;
-const PAGE_HORIZONTAL_INSET: f32 = 62.;
+const SIDEBAR_FULL: f32 = 228.;
+const SIDEBAR_COMPACT: f32 = 72.;
 
-pub fn page_content_width(window_width: f32) -> f32 {
-    (window_width - SIDEBAR_WIDTH - PAGE_HORIZONTAL_INSET).max(360.)
+pub fn sidebar_width(collapsed: bool) -> f32 {
+    if collapsed {
+        SIDEBAR_COMPACT
+    } else {
+        SIDEBAR_FULL
+    }
 }
 
-pub fn playlist_grid_columns(window_width: f32) -> usize {
-    let available = page_content_width(window_width);
+pub(super) struct SidebarSlide {
+    from: f32,
+    current: f32,
+    started: Instant,
+}
+
+impl SidebarSlide {
+    pub(super) fn new(from: f32, started: Instant) -> Self {
+        Self {
+            from,
+            current: from,
+            started,
+        }
+    }
+
+    pub(super) fn width(&self) -> f32 {
+        self.current
+    }
+
+    pub(super) fn advance(&mut self, collapsed: bool, now: Instant) -> bool {
+        let t = eased_progress(now.saturating_duration_since(self.started), PAGE_DURATION);
+        self.current = (self.from + (sidebar_width(collapsed) - self.from) * t).round();
+        t < 1.
+    }
+}
+
+// 12 (внешний правый отступ сцены) + 24 (левый отступ страницы)
+// + 4 (правый зазор сцены) + 20 (желоб прокрутки) + 2 (рамки сцены) = 62.
+const PAGE_HORIZONTAL_INSET: f32 = 62.;
+
+pub fn page_content_width(window_width: f32, sidebar: f32) -> f32 {
+    (window_width - sidebar - PAGE_HORIZONTAL_INSET).max(360.)
+}
+
+pub fn playlist_grid_columns(content_width: f32) -> usize {
     let stride = PLAYLIST_CARD_WIDTH + PLAYLIST_CARD_SPACING;
-    ((available + PLAYLIST_CARD_SPACING) / stride)
+    ((content_width + PLAYLIST_CARD_SPACING) / stride)
         .floor()
         .max(1.) as usize
 }
 
-pub fn home_track_columns(window_width: f32) -> usize {
-    if page_content_width(window_width) >= 1040. {
-        2
-    } else {
-        1
-    }
+pub fn home_track_columns(content_width: f32) -> usize {
+    if content_width >= 1040. { 2 } else { 1 }
 }
 
 pub fn home_track_limit(window: iced::Size, has_other_sections: bool) -> usize {
@@ -80,19 +116,29 @@ pub fn eased_progress(elapsed: Duration, duration: Duration) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageDirection {
+pub enum PageMotion {
     Push,
     Pop,
+    Fade,
 }
 
 pub enum OutgoingPage<D> {
     Page(Page),
     PreviousDetail,
     Detail(Box<D>),
+    LocalPlaylist(Box<LocalPlaylistSnapshot>),
+}
+
+pub struct LocalPlaylistSnapshot {
+    pub(super) id: i64,
+    pub(super) query: String,
+    pub(super) playlist: Option<(i64, String)>,
+    pub(super) entries: Vec<Entry>,
+    pub(super) prompt: Option<PlaylistPrompt>,
 }
 
 pub struct PageTransition<D> {
-    direction: PageDirection,
+    motion: PageMotion,
     outgoing: OutgoingPage<D>,
     started: Instant,
     duration: Duration,
@@ -100,24 +146,27 @@ pub struct PageTransition<D> {
 
 #[derive(Clone, Copy)]
 pub struct PageFrame {
-    direction: PageDirection,
+    motion: PageMotion,
     started: Instant,
     duration: Duration,
 }
 
 impl<D> PageTransition<D> {
     pub fn push(outgoing: OutgoingPage<D>) -> Self {
-        Self {
-            direction: PageDirection::Push,
-            outgoing,
-            started: Instant::now(),
-            duration: PAGE_DURATION,
-        }
+        Self::new(PageMotion::Push, outgoing)
     }
 
     pub fn pop(outgoing: OutgoingPage<D>) -> Self {
+        Self::new(PageMotion::Pop, outgoing)
+    }
+
+    pub fn fade(outgoing: OutgoingPage<D>) -> Self {
+        Self::new(PageMotion::Fade, outgoing)
+    }
+
+    fn new(motion: PageMotion, outgoing: OutgoingPage<D>) -> Self {
         Self {
-            direction: PageDirection::Pop,
+            motion,
             outgoing,
             started: Instant::now(),
             duration: PAGE_DURATION,
@@ -136,7 +185,7 @@ impl<D> PageTransition<D> {
         self.active(now).then(|| {
             (
                 PageFrame {
-                    direction: self.direction,
+                    motion: self.motion,
                     started: self.started,
                     duration: self.duration,
                 },
@@ -147,8 +196,8 @@ impl<D> PageTransition<D> {
 }
 
 impl PageFrame {
-    pub fn direction(self) -> PageDirection {
-        self.direction
+    pub fn motion(self) -> PageMotion {
+        self.motion
     }
 
     pub fn active(self, now: Instant) -> bool {
@@ -161,9 +210,13 @@ impl PageFrame {
     }
 
     pub fn progress(self, now: Instant) -> f32 {
-        let elapsed = now.saturating_duration_since(self.started).as_secs_f32()
-            / self.duration.as_secs_f32();
-        ease_out_cubic(elapsed)
+        let elapsed = now.saturating_duration_since(self.started);
+        match self.motion {
+            PageMotion::Fade => eased_progress(elapsed, self.duration),
+            PageMotion::Push | PageMotion::Pop => {
+                ease_out_cubic(elapsed.as_secs_f32() / self.duration.as_secs_f32())
+            }
+        }
     }
 }
 
