@@ -1197,12 +1197,12 @@ fn fk_browse_source_unifies_music_playlists_and_search() {
     // Fk in Search does not fire network search on keystrokes, and matches local tracks & playlists on submit.
     drop(app.handle(Message::Page(Page::Search)));
     assert_eq!(app.search_source, BrowseSource::Fk);
-    drop(app.handle(Message::Query("синий".into())));
+    drop(app.handle(Message::Query(tracks[0].title.to_lowercase())));
     assert!(!app.search_view().searched);
     drop(app.handle(Message::Search));
     assert!(app.search_view().searched);
     assert_eq!(app.search_view().tracks.len(), 1);
-    assert_eq!(app.search_view().tracks.visible(4)[0].title, "Синий час");
+    assert_eq!(app.search_view().tracks.visible(4)[0].title, tracks[0].title);
 
     drop(app.handle(Message::Query("ночной".into())));
     drop(app.handle(Message::Search));

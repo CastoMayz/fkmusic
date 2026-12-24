@@ -330,7 +330,7 @@ impl Audio {
                 .format()
                 .map_or_else(|| "Поток".into(), |format| format.label()),
             Some(stream) => stream.starting_label().into(),
-            None => "Тестовый сигнал".into(),
+            None => "Демо".into(),
         }
     }
 

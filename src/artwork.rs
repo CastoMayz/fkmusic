@@ -216,6 +216,17 @@ async fn download_artwork(url: &str, alternatives: &[String], kind: ArtworkKind)
 }
 
 async fn download(raw: &str, kind: ArtworkKind) -> Option<Handle> {
+    let local: Option<&[u8]> = match raw {
+        "demo:wonderland33" => Some(include_bytes!("../assets/demo/wonderland33.jpg")),
+        "demo:memories" => Some(include_bytes!("../assets/demo/memories.jpg")),
+        "demo:come-as-you-are" => Some(include_bytes!("../assets/demo/come-as-you-are.jpg")),
+        _ => None,
+    };
+    if let Some(bytes) = local {
+        return tokio::task::spawn_blocking(move || prepare_image(bytes.to_vec(), kind))
+            .await
+            .ok()?;
+    }
     let url = checked_artwork(raw)?;
     let mut child = Command::new("curl")
         .args([

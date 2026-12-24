@@ -255,30 +255,34 @@ pub enum PlaylistPrompt {
 }
 
 pub fn demo_tracks() -> Vec<Track> {
-    ["Синий час", "Медленный свет", "После дождя"]
-        .into_iter()
-        .enumerate()
-        .map(|(index, title)| Track {
-            owner: "0".into(),
-            id: index.to_string(),
-            title: title.into(),
-            artist: "Тестовые сигналы".into(),
-            seconds: 24,
-            subtitle: None,
-            artwork: None,
-            artwork_alternates: Vec::new(),
-            album: None,
-            vk_liked: None,
-            release_id: None,
-            artists: vec![VkArtist {
-                id: Some("demo".into()),
-                name: "Тестовые сигналы".into(),
-                artwork: None,
-                platform: Platform::Vk,
-            }],
-            playlist_item_id: None,
-        })
-        .collect()
+    [
+        ("no one", "ONDA ANDAR", "demo:wonderland33"),
+        ("Come As You Are", "Nirvana", "demo:come-as-you-are"),
+        ("Memories (feat. Kid Cudi)", "David Guetta", "demo:memories"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (title, artist, cover))| Track {
+        owner: "0".into(),
+        id: index.to_string(),
+        title: title.into(),
+        artist: artist.into(),
+        seconds: 24,
+        subtitle: None,
+        artwork: Some(cover.into()),
+        artwork_alternates: Vec::new(),
+        album: None,
+        vk_liked: None,
+        release_id: None,
+        artists: vec![VkArtist {
+            id: Some(format!("demo-{index}")),
+            name: artist.into(),
+            artwork: Some(cover.into()),
+            platform: Platform::Vk,
+        }],
+        playlist_item_id: None,
+    })
+    .collect()
 }
 
 pub(crate) fn demo_playlist(id: &str, title: &str, album: bool) -> VkPlaylist {
@@ -289,9 +293,9 @@ pub(crate) fn demo_playlist(id: &str, title: &str, album: bool) -> VkPlaylist {
         access_key: None,
         description: None,
         artwork: None,
-        subtitle: album.then(|| "Тестовые сигналы".into()),
+        subtitle: None,
         count: Some(3),
-        year: album.then_some(2026),
+        year: None,
         kind: album.then(|| "album".into()),
         editable: None,
     }

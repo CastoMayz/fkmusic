@@ -534,7 +534,9 @@ impl Source {
 
     pub async fn vk_playlists(&self, offset: u32) -> Result<PlaylistPage, String> {
         let Self::Vk(vk) = self else {
-            let items = vec![demo_playlist("1", "Вечерние записи", false)];
+            let mut mix = demo_playlist("10", "Вечерние записи", false);
+            mix.artwork = demo_tracks()[0].artwork.clone();
+            let items = vec![mix];
             return Ok(PlaylistPage {
                 total: Some(items.len() as u32),
                 items,
@@ -562,7 +564,12 @@ impl Source {
             return soundcloud::playlist(playlist, self.soundcloud_token(), offset).await;
         }
         let Self::Vk(vk) = self else {
-            return self.vk_library(offset).await;
+            let mut page = self.vk_library(offset).await?;
+            if playlist.is_album() {
+                page.tracks.retain(|track| track.id == playlist.id);
+                page.total = playlist.count;
+            }
+            return Ok(page);
         };
         vk.track_page(
             json!({"action":"playlist_tracks","offset":offset,
@@ -576,11 +583,25 @@ impl Source {
             return soundcloud::artist_page(artist).await;
         }
         let Self::Vk(vk) = self else {
+            let tracks: Vec<_> = demo_tracks()
+                .into_iter()
+                .filter(|track| track.artist == artist.name)
+                .collect();
+            let releases = tracks
+                .iter()
+                .map(|track| {
+                    let mut single = demo_playlist(&track.id, &track.title, true);
+                    single.artwork = track.artwork.clone();
+                    single.subtitle = Some(track.artist.clone());
+                    single.count = Some(1);
+                    single
+                })
+                .collect();
             return Ok(ArtistPage {
                 artist,
                 bio: None,
-                tracks: demo_tracks(),
-                releases: vec![demo_playlist("2", "После дождя", true)],
+                tracks,
+                releases,
             });
         };
         match vk
@@ -636,7 +657,8 @@ impl Source {
             let query = query.to_lowercase();
             return Ok(match kind {
                 SearchKind::Artists => {
-                    let mut artists = demo_tracks()[0].artist_links();
+                    let mut artists: Vec<_> =
+                        demo_tracks().iter().flat_map(Track::artist_links).collect();
                     artists.retain(|artist| artist.name.to_lowercase().contains(&query));
                     SearchResults::Artists(artists)
                 }
@@ -1385,6 +1407,30 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn demo_artist_search_opens_the_matching_single() {
+        for track in demo_tracks() {
+            let SearchResults::Artists(mut artists) = Source::Demo
+                .search(Platform::Vk, track.artist.to_lowercase(), SearchKind::Artists)
+                .await
+                .unwrap()
+            else {
+                panic!("expected artists");
+            };
+            assert_eq!(artists.len(), 1);
+            let page = Source::Demo.artist_page(artists.remove(0)).await.unwrap();
+            assert_eq!(page.tracks.len(), 1);
+            assert!(page.tracks[0].same(&track));
+            assert_eq!(page.releases.len(), 1);
+            let single = page.releases.into_iter().next().unwrap();
+            assert_eq!(single.artwork, track.artwork);
+            let listing = Source::Demo.playlist_tracks(single, 0).await.unwrap();
+            assert_eq!(listing.total, Some(1));
+            assert_eq!(listing.tracks.len(), 1);
+            assert!(listing.tracks[0].same(&track));
+        }
+    }
 
     fn cookie(domain: &str, name: &str, value: &str) -> Value {
         json!({
