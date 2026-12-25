@@ -34,8 +34,11 @@ def main():
         run(app / "bin/ffmpeg.exe", "-version")
         run(app / "bin/deno.exe", "--version")
         shutil.copyfile(sys.argv[1], app / "tests.exe")
-        run(app / "tests.exe")
-        run(app / "tests.exe", "--ignored", "--test-threads=1")
+        env["RUST_BACKTRACE"] = "1"
+        # Serial output identifies the active test even if native code crashes.
+        for flags in ((), ("--ignored",)):
+            print("Running", "FFmpeg integration tests" if flags else "unit tests", flush=True)
+            run(app / "tests.exe", "--test-threads=1", "--nocapture", *flags)
 
 
 if __name__ == "__main__":

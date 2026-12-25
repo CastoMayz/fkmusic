@@ -8,8 +8,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(all(windows, test)))]
+use rodio::{DeviceSinkBuilder, MixerDeviceSink as PlaybackOutput};
+#[cfg(all(windows, test))]
+use rodio::queue::SourcesQueueOutput as PlaybackOutput;
 use rodio::{
-    DeviceSinkBuilder, MixerDeviceSink, Player, Source,
+    Player, Source,
     cpal::{
         self,
         traits::{DeviceTrait, HostTrait},
@@ -124,7 +128,7 @@ impl StreamState {
 
 pub struct Audio {
     player: Player,
-    output: MixerDeviceSink,
+    output: PlaybackOutput,
     duration: Duration,
     offset: Duration,
     stream: Option<Arc<StreamState>>,
@@ -177,7 +181,8 @@ pub fn output_devices() -> Vec<OutputDevice> {
     names
 }
 
-fn open_output(device_name: Option<&str>) -> Result<MixerDeviceSink, String> {
+#[cfg(not(all(windows, test)))]
+fn open_output(device_name: Option<&str>) -> Result<PlaybackOutput, String> {
     #[cfg(target_os = "linux")]
     if let Some(target) = device_name.and_then(|id| id.strip_prefix("pulse:")) {
         return pulse::open(target).or_else(|_| open_output(None));
@@ -207,7 +212,7 @@ impl Audio {
         index: usize,
         offset: Duration,
         volume: f32,
-        output: Option<MixerDeviceSink>,
+        output: Option<PlaybackOutput>,
         device_name: Option<&str>,
     ) -> Result<Self, String> {
         let duration = Duration::from_secs(24);
@@ -226,7 +231,7 @@ impl Audio {
         duration: Duration,
         offset: Duration,
         volume: f32,
-        output: Option<MixerDeviceSink>,
+        output: Option<PlaybackOutput>,
         device_name: Option<&str>,
     ) -> Result<(Self, StreamInput), String> {
         let state = Arc::new(StreamState::default());
@@ -248,14 +253,24 @@ impl Audio {
         volume: f32,
         offset: Duration,
         stream: Option<Arc<StreamState>>,
-        output: Option<MixerDeviceSink>,
+        output: Option<PlaybackOutput>,
         device_name: Option<&str>,
     ) -> Result<Self, String> {
-        let output = match output {
-            Some(output) => output,
-            None => open_output(device_name)?,
+        #[cfg(not(all(windows, test)))]
+        let (player, output) = {
+            let output = match output {
+                Some(output) => output,
+                None => open_output(device_name)?,
+            };
+            (Player::connect_new(output.mixer()), output)
         };
-        let player = Player::connect_new(output.mixer());
+        // Windows CI has no guaranteed WASAPI endpoint. Keep the real player
+        // and its queue alive without opening a device from a test thread.
+        #[cfg(all(windows, test))]
+        let (player, output) = {
+            let _ = (device_name, output);
+            Player::new()
+        };
         let meter = Arc::new(AudioMeter::default());
         player.set_volume(volume);
         player.append(meter::MeteredSource::new(source, meter.clone()));
@@ -345,7 +360,7 @@ impl Audio {
         self.player.empty()
     }
 
-    pub fn into_output(self) -> MixerDeviceSink {
+    pub fn into_output(self) -> PlaybackOutput {
         drop(self.player);
         self.meter.reset();
         self.output

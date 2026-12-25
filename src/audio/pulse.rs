@@ -1,6 +1,6 @@
 // PipeWire's PulseAudio compatibility server exposes desktop outputs, including Bluetooth.
 // Open the ALSA pulse plugin explicitly so the server can identify our stream by PID.
-use super::{DeviceSinkBuilder, DeviceTrait, HostTrait, MixerDeviceSink, OutputDevice, cpal};
+use super::{DeviceSinkBuilder, DeviceTrait, HostTrait, PlaybackOutput, OutputDevice, cpal};
 use serde_json::Value;
 use std::process::Command;
 
@@ -62,7 +62,7 @@ fn stream_id(inputs: &[Value], pid: &str) -> Option<u64> {
     own.next().is_none().then_some(id)
 }
 
-pub(super) fn open(target: &str) -> Result<MixerDeviceSink, ()> {
+pub(super) fn open(target: &str) -> Result<PlaybackOutput, ()> {
     let mut output = DeviceSinkBuilder::from_device(plugin().ok_or(())?)
         .map_err(|_| ())?
         .open_sink_or_fallback()
