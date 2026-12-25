@@ -88,3 +88,33 @@ jobs:
             target/macos/fkmusic-macos-${{ matrix.arch }}.zip
             target/macos/fkmusic-macos-${{ matrix.arch }}.zip.sha256
           if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install build tools
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          python -m pip install uv
+      - name: Build portable player
+        run: |
+          cargo +1.95.0 build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python packaging/windows/build.py
+      - name: Test the extracted Windows package
+        run: |
+          $result = cargo +1.95.0 test --release --locked --no-run --message-format=json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $test = $result | ConvertFrom-Json | Where-Object { $_.profile.test -and $_.executable -and $_.target.name -eq 'fkmusic' }
+          python packaging/windows/check.py $test.executable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fkmusic-windows-x64
+          path: |
+            target/windows/fkmusic-windows-x64.zip
+            target/windows/fkmusic-windows-x64.zip.sha256
+          if-no-files-found: error

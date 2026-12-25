@@ -3,7 +3,7 @@ use super::{
     accounts::{Action, action, merge_library_page},
     catalogue,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::desktop;
 use crate::{
     keyring::{self, AccountKind},
@@ -97,7 +97,7 @@ impl App {
                     |result| action(Action::YouTubeConnected(result)),
                 );
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Action::YouTubeGuide => {
                 if std::process::Command::new(desktop::OPEN_URL)
                     .arg("https://ytmusicapi.readthedocs.io/en/stable/setup/browser.html#copy-authentication-headers")
@@ -108,13 +108,13 @@ impl App {
                         Some("Не удалось открыть инструкцию в браузере".into());
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Action::YouTubeClipboard if !self.accounts.youtube_busy && !self.source.is_demo() => {
                 self.accounts.youtube_busy = true;
                 self.accounts.youtube_error = None;
                 return iced::clipboard::read().map(|value| action(Action::YouTubeHeaders(value)));
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Action::YouTubeHeaders(value) if self.accounts.youtube_busy => {
                 let Some(raw) = value else {
                     self.accounts.youtube_busy = false;

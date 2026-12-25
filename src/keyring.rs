@@ -52,7 +52,105 @@ fn encode_session(session: &Value) -> Result<Vec<u8>, String> {
 
 pub use backend::{clear, load, save};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod backend {
+    use super::*;
+    use std::{
+        fs,
+        io::ErrorKind,
+        path::PathBuf,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+
+    fn path(kind: AccountKind) -> Result<PathBuf, String> {
+        Ok(crate::desktop::data_dir()?.join(format!("{}.dpapi", kind.account())))
+    }
+
+    fn transform(mut bytes: Vec<u8>, protect: bool) -> Result<Vec<u8>, String> {
+        if bytes.is_empty() || bytes.len() > MAX_SESSION + 16384 {
+            return Err("Недопустимый размер сессии".into());
+        }
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: bytes.len() as u32,
+            pbData: bytes.as_mut_ptr(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // DPAPI owns the output allocation. The input stays alive through the call.
+        unsafe {
+            let ok = if protect {
+                CryptProtectData(
+                    &input,
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "Ошибка защиты сессии Windows: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(output.pbData.cast());
+            Ok(data)
+        }
+    }
+
+    pub async fn load(kind: AccountKind) -> Result<Option<Value>, String> {
+        match fs::read(path(kind)?) {
+            Ok(bytes) => decode_session(kind, &transform(bytes, false)?).map(Some),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub async fn save(kind: AccountKind, session: &Value) -> Result<(), String> {
+        let data = transform(encode_session(session)?, true)?;
+        let path = path(kind)?;
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| fs::write(&temp, data))
+            .and_then(|_| fs::rename(&temp, &path))
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn clear(kind: AccountKind) -> Result<(), String> {
+        match fs::remove_file(path(kind)?) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    #[test]
+    fn protected_session_round_trip() {
+        let plain = b"session-test".to_vec();
+        let encrypted = transform(plain.clone(), true).unwrap();
+        assert_ne!(encrypted, plain);
+        assert_eq!(transform(encrypted, false).unwrap(), plain);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod backend {
     use std::{io::ErrorKind, process::Stdio, time::Duration};
 

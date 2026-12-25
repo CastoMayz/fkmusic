@@ -1,3 +1,4 @@
+#[cfg(unix)]
 mod login;
 
 use std::{
@@ -43,7 +44,7 @@ struct Reply<T> {
 }
 
 fn bridge_command() -> Command {
-    let mut command = Command::new(desktop::python("FKMUSIC_YOUTUBE_PYTHON", "youtube"));
+    let mut command = desktop::bridge("youtube", "youtube_bridge", include_str!("../../scripts/youtube_bridge.py"));
     #[cfg(target_os = "macos")]
     {
         let mut paths: Vec<_> = desktop::bundled_bin()
@@ -58,12 +59,6 @@ fn bridge_command() -> Command {
         }
     }
     command
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            include_str!("../../scripts/youtube_bridge.py"),
-        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -200,7 +195,7 @@ pub async fn browser_login() -> Result<Option<Connection>, String> {
     Err("Для подключения аккаунта импортируй сессию из браузера".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub async fn connect(raw: String) -> Result<Connection, String> {
     if raw.trim().is_empty() || raw.len() > 256 * 1024 {
         return Err("Скопируй заголовки запроса из YouTube Music".into());

@@ -2,28 +2,30 @@ mod icon;
 mod instance;
 pub mod media;
 
+#[cfg(target_os = "linux")]
+use std::{env, fs, io};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-#[cfg(target_os = "linux")]
-use std::{env, fs, io};
 
 #[cfg(target_os = "linux")]
 use image::imageops::FilterType;
 
-pub use icon::{IconVariant, logo_handle, window_icon};
-#[cfg(target_os = "macos")]
-pub use icon::macos_tray_icon;
+#[cfg(any(windows, target_os = "macos"))]
+pub use icon::native_tray_icon;
 #[cfg(target_os = "linux")]
 pub use icon::tray_icon;
+pub use icon::{IconVariant, logo_handle, window_icon};
 pub use instance::{ActivationReceiver, InstanceAcquisition, SingleInstance};
 
 pub const APP_ID: &str = "io.github.castomayz.fkmusic";
 
 #[cfg(target_os = "macos")]
 pub const OPEN_URL: &str = "/usr/bin/open";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub const OPEN_URL: &str = "explorer.exe";
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const OPEN_URL: &str = "xdg-open";
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -98,6 +100,50 @@ pub fn open_path(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Не удалось открыть папку: {error}"))
 }
 
+#[cfg(windows)]
+fn portable(relative: &str) -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?.parent()?.join(relative);
+    path.exists().then_some(path)
+}
+
+pub fn background(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command.kill_on_drop(true);
+    command
+}
+
+pub fn bridge(service: &str, name: &str, source: &str) -> tokio::process::Command {
+    let variable = if service == "youtube" {
+        "FKMUSIC_YOUTUBE_PYTHON"
+    } else {
+        "FKMUSIC_VK_PYTHON"
+    };
+    let mut command = background(python(variable, service));
+    command.args(["-I", "-B", "-u", "-X", "utf8"]);
+    // Large scripts exceed CreateProcessW's command-line limit.
+    #[cfg(windows)]
+    {
+        if let Some(bin) = portable("bin") {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            if let Ok(paths) =
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+            {
+                command.env("PATH", paths);
+            }
+        }
+        if let Some(path) = portable(&format!("scripts/{name}.py")) {
+            command.arg(path);
+            return command;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+    command.args(["-c", source]);
+    command
+}
+
 pub fn check_environment() -> EnvironmentInfo {
     EnvironmentInfo {
         ffmpeg: check_ffmpeg(),
@@ -108,6 +154,8 @@ pub fn check_environment() -> EnvironmentInfo {
 
 fn check_ffmpeg() -> ToolStatus {
     let mut command = Command::new(ffmpeg_program());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
     command
         .arg("-version")
         .stdin(Stdio::null())
@@ -143,7 +191,11 @@ fn check_ffmpeg() -> ToolStatus {
     }
 }
 
-fn ffmpeg_program() -> PathBuf {
+pub fn ffmpeg_program() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = portable("bin/ffmpeg.exe") {
+        return path;
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(bundled) = bundled_bin() {
@@ -163,6 +215,8 @@ fn ffmpeg_program() -> PathBuf {
 fn check_python_tool(override_variable: &str, service: &str, module: &str) -> ToolStatus {
     let binary = python(override_variable, service);
     let mut command = Command::new(&binary);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
     if module == "vkpymusic" {
         command.args([
             "-I",
@@ -211,7 +265,16 @@ pub fn data_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Не задан каталог данных пользователя".into())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn data_dir() -> Result<PathBuf, String> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|root| root.join("fkmusic"))
+        .ok_or_else(|| "Не задан LOCALAPPDATA".into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn data_dir() -> Result<PathBuf, String> {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -247,6 +310,10 @@ pub fn python(override_variable: &str, service: &str) -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(python) = bundle_resource("python/bin/python3.13") {
         return python;
+    }
+    #[cfg(windows)]
+    if let Some(path) = portable("python/python.exe") {
+        return path;
     }
     let relative = format!(".local/{service}/bin/python");
     #[cfg(target_os = "macos")]

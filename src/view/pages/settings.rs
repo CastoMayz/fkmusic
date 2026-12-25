@@ -400,11 +400,11 @@ fn accounts_tab(app: &App) -> Element<'_, Message> {
                 .on_press(Message::Accounts(Account::YouTubeBrowser)),
         );
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if !services.vk_demo && accounts.youtube_profile.is_none() && !accounts.youtube_busy {
         yt = yt
             .push(
-                text("Если вход в окне не сработает, можно импортировать сессию из браузера.")
+                text("Импортируй сессию из браузера. Никому не передавай данные входа.")
                     .size(12)
                     .color(c.muted),
             )

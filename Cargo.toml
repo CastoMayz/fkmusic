@@ -30,3 +30,9 @@ tray-icon = { version = "0.28", default-features = false }
 
 [profile.release]
 strip = "symbols"
+
+[target.'cfg(windows)'.dependencies]
+rusqlite = { version = "0.39", features = ["bundled"] }
+tray-icon = { version = "0.28", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"] }
+windows = { version = "0.62.2", features = ["Media_Playback"] }

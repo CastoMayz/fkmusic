@@ -870,7 +870,7 @@ async fn compact_marquees_scroll_only_overflowing_lines_and_leave_clock_fixed() 
         track.artist = if artist {
             "Длинное имя исполнителя ".repeat(4)
         } else {
-            "Ира".into()
+            "Я".into()
         };
         track.artists.clear();
         app.test_set_player_track(track);
@@ -911,8 +911,8 @@ async fn compact_marquees_scroll_only_overflowing_lines_and_leave_clock_fixed() 
                 before[span.clone()] != after[span]
             })
         };
-        assert_eq!(changed(76, 136, 18..34), title);
-        assert_eq!(changed(76, 136, 39..54), artist);
+        assert_eq!(changed(76, 136, 18..34), title, "title={title}, artist={artist}");
+        assert_eq!(changed(76, 136, 39..54), artist, "title={title}, artist={artist}");
         assert!(!changed(146, 218, 39..54));
     }
 }

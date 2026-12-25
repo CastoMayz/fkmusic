@@ -38,7 +38,7 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_tooltip("fkmusic")
-            .with_icon(desktop::macos_tray_icon(icon_variant)?)
+            .with_icon(desktop::native_tray_icon(icon_variant)?)
             .with_menu(Box::new(menu))
             .build()
             .ok()?;
@@ -82,7 +82,7 @@ impl Tray {
         let icon_changed = self.playback.icon != playback.icon;
         self.playback = playback;
         if icon_changed {
-            let _ = self.icon.set_icon(desktop::macos_tray_icon(playback.icon));
+            let _ = self.icon.set_icon(desktop::native_tray_icon(playback.icon));
         }
         self.previous.set_enabled(playback.can_go_back);
         self.next.set_enabled(playback.can_advance);

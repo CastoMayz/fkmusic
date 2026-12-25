@@ -7,7 +7,9 @@ use std::{
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "linux")]
+use tokio::process::Command;
 use url::Url;
 
 use crate::{
@@ -78,13 +80,7 @@ async fn request<T: DeserializeOwned>(mut payload: Value) -> Result<T, String> {
         map.entry("client_id").or_insert_with(|| json!(cid));
     }
     tokio::time::timeout(Duration::from_secs(35), async {
-        let mut child = Command::new(desktop::python("FKMUSIC_VK_PYTHON", "vk"))
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                include_str!("../../scripts/soundcloud_bridge.py"),
-            ])
+        let mut child = desktop::bridge("vk", "soundcloud_bridge", include_str!("../../scripts/soundcloud_bridge.py"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

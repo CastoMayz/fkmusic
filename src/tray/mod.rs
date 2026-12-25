@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "macos")]
-pub mod macos;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod native;
 
 #[cfg(target_os = "linux")]
 pub use linux::start;

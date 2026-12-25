@@ -1,7 +1,13 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
-pub mod macos;
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::MediaControls;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::MediaControls;
 
 use std::time::{Duration, Instant};
 

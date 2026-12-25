@@ -72,8 +72,8 @@ pub fn tray_icon(variant: IconVariant) -> ksni::Icon {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn macos_tray_icon(variant: IconVariant) -> Option<tray_icon::Icon> {
+#[cfg(any(windows, target_os = "macos"))]
+pub fn native_tray_icon(variant: IconVariant) -> Option<tray_icon::Icon> {
     let size = 32;
     let image = image::imageops::resize(rendered_logo(variant), size, size, FilterType::CatmullRom);
     tray_icon::Icon::from_rgba(image.into_raw(), size, size).ok()

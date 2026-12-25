@@ -1,6 +1,6 @@
 <div align="center">
   <h1>fkmusic</h1>
-  <p>Плеер для ВК Музыки, YouTube Music и SoundCloud на Linux и macOS.</p>
+  <p>Плеер для ВК Музыки, YouTube Music и SoundCloud на Windows, Linux и macOS.</p>
   <img src="assets/demo.png" width="880" alt="Главный экран fkmusic в деморежиме">
 </div>
 
@@ -33,6 +33,30 @@
 | L | Текст песни |
 | Q | Очередь |
 | Ctrl + K или ⌘ K | Поиск |
+
+## Windows 10 и 11 (x64)
+
+Распакуй `fkmusic-windows-x64.zip` целиком и запусти `fkmusic.exe`.
+Рядом с ним должны остаться папки `bin`, `python` и `scripts`.
+Если окно не появляется или экран остаётся чёрным, запусти
+`fkmusic-software.cmd` для программной отрисовки.
+
+ВК подключается по QR-коду. Для YouTube Music и SoundCloud открой настройки
+и импортируй сессию или токен из браузера. Не передавай эти данные другим людям.
+Библиотека и настройки хранятся в `%LOCALAPPDATA%\fkmusic`.
+Сессии зашифрованы с помощью Windows DPAPI для текущего пользователя.
+
+Архив и контрольная сумма доступны в артефакте `fkmusic-windows-x64`
+после успешной сборки [Desktop](https://github.com/CastoMayz/fkmusic/actions/workflows/desktop.yml).
+Для самостоятельной сборки нужны Rust 1.95 или новее с MSVC, Visual Studio
+Build Tools с компонентами C++, Python 3.11+ и uv.
+
+```powershell
+cargo build --release --locked
+python packaging/windows/build.py
+```
+
+Готовый ZIP появится в `target/windows`.
 
 ## Установка на Linux
 
@@ -113,8 +137,8 @@ uv pip install --python .local/youtube/bin/python -r requirements-youtube.txt
 ```
 
 - **ВК Музыка.** В настройках выбери вход по QR и подтверди его в приложении ВК.
-- **YouTube Music.** Поиск работает без аккаунта. Для личной коллекции войди
-  через Google в настройках (на Linux нужны системный Python с PyGObject, GTK 3
+- **YouTube Music.** Поиск работает без аккаунта. Для личной коллекции на Windows импортируй сессию из браузера.
+  На Linux и macOS войди через Google в настройках (на Linux нужны системный Python с PyGObject, GTK 3
   и WebKitGTK 4.1, на macOS используется встроенный `WKWebView`, также доступен
   ручной импорт сессии).
 - **SoundCloud.** Поиск и воспроизведение работают без аккаунта. Для лайков и

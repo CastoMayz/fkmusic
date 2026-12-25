@@ -3,7 +3,7 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 use iced::{Task, task::Handle};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::AsyncWriteExt, time::timeout};
 use url::Url;
 
 use crate::{
@@ -145,13 +145,7 @@ async fn lookup(source: Source, track: Track) -> Lookup {
 }
 
 async fn external(track: &Track, timed_only: bool) -> Option<Lookup> {
-    let mut child = Command::new(desktop::python("FKMUSIC_VK_PYTHON", "vk"))
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            include_str!("../scripts/lyrics_bridge.py"),
-        ])
+    let mut child = desktop::bridge("vk", "lyrics_bridge", include_str!("../scripts/lyrics_bridge.py"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

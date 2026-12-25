@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     sync::{Mutex, mpsc},
 };
 use url::Url;
@@ -1356,18 +1356,12 @@ struct Bridge {
 
 impl Bridge {
     fn start(web: bool) -> Result<Self, String> {
-        let mut child = Command::new(desktop::python("FKMUSIC_VK_PYTHON", "vk"))
-            .args([
-                "-I",
-                "-B",
-                "-u",
-                "-c",
-                if web {
-                    include_str!("../../scripts/vk_web_bridge.py")
-                } else {
-                    include_str!("../../scripts/vk_bridge.py")
-                },
-            ])
+        let mut command = if web {
+            desktop::bridge("vk", "vk_web_bridge", include_str!("../../scripts/vk_web_bridge.py"))
+        } else {
+            desktop::bridge("vk", "vk_bridge", include_str!("../../scripts/vk_bridge.py"))
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

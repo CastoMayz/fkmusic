@@ -358,11 +358,11 @@ pub enum Action {
     VkProfile(u64, Result<AccountProfile, String>),
     ReloadVk,
     YouTubeBrowser,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     YouTubeGuide,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     YouTubeClipboard,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     YouTubeHeaders(Option<String>),
     YouTubeConnected(Result<Option<Connection>, String>),
     RetryYouTubeRestore,

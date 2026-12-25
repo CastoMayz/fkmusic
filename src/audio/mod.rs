@@ -18,7 +18,6 @@ use rodio::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::Command,
     time::{Instant, timeout, timeout_at},
 };
 use url::Url;
@@ -501,18 +500,7 @@ impl StreamInput {
         start_timeout: Duration,
         on_ready: impl Fn(),
     ) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        let mut command = {
-            let binary = crate::desktop::bundled_bin()
-                .into_iter()
-                .chain([crate::desktop::HOMEBREW_BIN.into()])
-                .map(|path| path.join("ffmpeg"))
-                .find(|path| path.is_file())
-                .unwrap_or_else(|| "ffmpeg".into());
-            Command::new(binary)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let mut command = Command::new("ffmpeg");
+        let mut command = crate::desktop::background(crate::desktop::ffmpeg_program());
         command.args([
             "-nostdin",
             "-hide_banner",

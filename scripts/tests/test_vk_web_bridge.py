@@ -18,7 +18,7 @@ class WebTest(unittest.TestCase):
         return website
 
     def test_qr_device_name(self):
-        for platform, label in [("darwin", "macOS"), ("linux", "Linux")]:
+        for platform, label in [("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")]:
             website = self.website()
             website.request = lambda *a, **k: SimpleNamespace(text='window.init={"auth":{"host_app_id":7913379}};')
             website.api = unittest.mock.Mock(side_effect=[
@@ -42,7 +42,7 @@ class WebTest(unittest.TestCase):
         ])
         with (patch.object(web, "send") as send, patch.object(web, "receive", side_effect=[
                 {"answer": "001 234"}, {"answer": "002345"}]),
-                patch.object(web.select, "select", return_value=([sys.stdin], [], [])),
+                patch.object(web, "answer_ready", return_value=True),
                 patch.object(website, "finish") as finish):
             website.qr_login()
         events = [(c.args[0], c.kwargs) for c in send.call_args_list]

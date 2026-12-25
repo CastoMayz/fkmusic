@@ -7,7 +7,7 @@ use std::{
 
 use iced::{Color, Task, widget::image::Handle};
 use image::{ImageReader, Limits};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::io::AsyncReadExt;
 
 use crate::model::checked_artwork;
 
@@ -228,7 +228,7 @@ async fn download(raw: &str, kind: ArtworkKind) -> Option<Handle> {
             .ok()?;
     }
     let url = checked_artwork(raw)?;
-    let mut child = Command::new("curl")
+    let mut child = crate::desktop::background("curl")
         .args([
             "--disable",
             "--silent",

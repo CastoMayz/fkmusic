@@ -125,7 +125,7 @@ pub enum Message {
     Activate,
     Tray(tray::Event),
     Media(desktop::media::MediaEvent),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     StartTray,
     TrackDetails(u64, Track),
     StreamEnded(u64, Result<(), String>),
@@ -170,10 +170,10 @@ pub struct App {
     tray_playback: Option<watch::Sender<tray::Playback>>,
     #[cfg(target_os = "linux")]
     media_state: Option<watch::Sender<desktop::media::MediaState>>,
-    #[cfg(target_os = "macos")]
-    macos_tray: Option<tray::macos::Tray>,
-    #[cfg(target_os = "macos")]
-    macos_media: Option<desktop::media::macos::MediaControls>,
+    #[cfg(any(windows, target_os = "macos"))]
+    native_tray: Option<tray::native::Tray>,
+    #[cfg(any(windows, target_os = "macos"))]
+    native_media: Option<desktop::media::MediaControls>,
     media_seek_generation: u64,
     source: Source,
     accounts: accounts::Accounts,
@@ -341,10 +341,10 @@ impl App {
             tray_playback: None,
             #[cfg(target_os = "linux")]
             media_state: None,
-            #[cfg(target_os = "macos")]
-            macos_tray: None,
-            #[cfg(target_os = "macos")]
-            macos_media: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            native_tray: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            native_media: None,
             media_seek_generation: 0,
             source: if demo { Source::Demo } else { Source::vk() },
             accounts: accounts::Accounts::default(),
@@ -433,7 +433,7 @@ impl App {
             } else {
                 Subscription::none()
             },
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             iced::window::open_events().map(|_| Message::StartTray),
             iced::window::close_requests().map(Message::Close),
             iced::window::resize_events().map(|(id, size)| Message::Resized(id, size)),
@@ -485,15 +485,15 @@ impl App {
                 true
             });
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let playback = self.tray_snapshot(self.resolved_icon_variant());
-            if let Some(tray) = &mut self.macos_tray {
+            if let Some(tray) = &mut self.native_tray {
                 tray.update(playback);
             }
-            if self.macos_media.is_some() {
+            if self.native_media.is_some() {
                 let snapshot = self.media_snapshot();
-                if let Some(media) = &mut self.macos_media {
+                if let Some(media) = &mut self.native_media {
                     media.update(snapshot);
                 }
             }
@@ -962,20 +962,20 @@ impl App {
             }
             Message::Close(_) | Message::Resized(..) => {}
             Message::Activate => return self.show_window(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             Message::StartTray => {
                 let mut tasks = Vec::new();
-                if self.macos_tray.is_none()
+                if self.native_tray.is_none()
                     && let Some((tray, events)) =
-                        tray::macos::Tray::start(self.resolved_icon_variant())
+                        tray::native::Tray::start(self.resolved_icon_variant())
                 {
-                    self.macos_tray = Some(tray);
+                    self.native_tray = Some(tray);
                     tasks.push(events.map(Message::Tray));
                 }
-                if self.macos_media.is_none() {
+                if self.native_media.is_none() {
                     let (media, events) =
-                        desktop::media::macos::MediaControls::start(self.media_snapshot());
-                    self.macos_media = Some(media);
+                        desktop::media::MediaControls::start(self.media_snapshot());
+                    self.native_media = Some(media);
                     tasks.push(events.map(Message::Media));
                 }
                 return Task::batch(tasks);

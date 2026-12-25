@@ -74,6 +74,23 @@ def receive():
     return json.loads(line)
 
 
+def answer_ready(timeout):
+    if sys.platform != "win32":
+        return bool(select.select([sys.stdin], [], [], timeout)[0])
+
+    # Winsock select() only accepts sockets. The player sends answers over a pipe.
+    import _winapi
+    import msvcrt
+    handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    end = time.monotonic() + timeout
+    while not _winapi.PeekNamedPipe(handle, 0)[0]:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.1))
+    return True
+
+
 def trusted_url(raw, hosts):
     try:
         url = urlsplit(raw)
@@ -304,7 +321,7 @@ class Website:
             "auth." + method, {"client_id": APP, **values}, auth=True, version=version)
         anonymous = call("getAnonymToken", {})["token"]
         data = call("getQrAuthData", {"app_id": APP, "origin": SITE, "lang": "0"})
-        system = {"darwin": "macOS", "linux": "Linux"}.get(sys.platform, sys.platform)
+        system = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, sys.platform)
         qr = call("getAuthCode", {"device_name": f"fkmusic on {system}", "auth_code_flow": "0",
                   "verification_hash": data["code_auth_verification_hash"], "force_regenerate": "1",
                   "anonymous_token": anonymous}, "5.126")
@@ -337,8 +354,7 @@ class Website:
                 else:
                     send("status", message="Подтверди вход на телефоне" if state == 1 else "Ожидаем сканирования QR")
                 previous = state
-            readable, _, _ = select.select([sys.stdin], [], [], min(3, max(0, deadline - time.monotonic())))
-            if readable:
+            if answer_ready(min(3, max(0, deadline - time.monotonic()))):
                 code = "".join(receive().get("answer", "").split())
                 if not re.fullmatch(r"[0-9]{6}", code):
                     send("challenge", prompt="Нужны ровно шесть цифр с экрана телефона")
